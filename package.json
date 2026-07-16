@@ -4,9 +4,14 @@
   "description": "Paper Trading + Backtesting Webapp",
   "private": true,
   "scripts": {
-    "dev": "concurrently \"npm run server\" \"npm run client\"",
-    "server": "node server/index.js",
-    "client": "cd client && npm run dev"
+    "postinstall": "npm --prefix client install && npm --prefix server install",
+    "dev": "concurrently --kill-others-on-fail \"npm run server\" \"npm run client\"",
+    "server": "npm --prefix server run dev",
+    "client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "test": "npm --prefix server test",
+    "backtest": "node server/backtest-cli.js",
+    "strategy": "node server/strategy-cli.js"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"

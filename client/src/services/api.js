@@ -1,114 +1,202 @@
 /**
- * API client for backend communication
+ * Small API client for the trading server.
+ *
+ * The server is the source of truth for every portfolio mutation.  Keeping
+ * response parsing and error handling here makes it much harder for the UI to
+ * accidentally treat a rejected request as a successful trade.
  */
 
 const API_BASE = '/api'
 
-/**
- * Fetch portfolio state from server
- * @returns {Promise<{cash: number, positions: object, orders: array, transactions: array}>}
- */
-export async function getPortfolio() {
-  try {
-    const response = await fetch(`${API_BASE}/portfolio`)
-    if (!response.ok) {
-      throw new Error(`Failed to fetch portfolio: ${response.status}`)
+async function request(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers
     }
-    const data = await response.json()
-    
-    // Transform backend format to frontend format
-    const positions = {}
-    if (data.positions && Array.isArray(data.positions)) {
-      data.positions.forEach(pos => {
-        positions[pos.symbol] = {
-          quantity: pos.quantity,
-          averageCost: pos.average_cost
-        }
-      })
-    }
-    
-    return {
-      cash: data.cash_balance || 10000,
-      positions,
-      createdAt: data.created_at,
-      resetAt: data.reset_at
-    }
-  } catch (error) {
-    console.error('[API] getPortfolio error:', error)
+  })
+
+  const payload = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    const apiError = payload.error
+    const error = new Error(
+      (apiError && typeof apiError === 'object' ? apiError.message : apiError)
+        || `Request failed (${response.status})`
+    )
+    error.status = response.status
+    error.code = apiError && typeof apiError === 'object' ? apiError.code : null
+    error.details = apiError && typeof apiError === 'object' ? apiError.details : payload.details
     throw error
   }
+
+  return payload
 }
 
-/**
- * Sync a trade with the server
- * @param {object} order - Order details
- * @param {string} order.symbol - Stock symbol
- * @param {string} order.side - 'buy' or 'sell'
- * @param {string} order.type - 'market', 'limit', or 'stop'
- * @param {number} order.quantity - Number of shares
- * @param {number} order.price - Price per share
- * @returns {Promise<object>} - Server response
- */
-export async function postOrder(order) {
-  try {
-    const response = await fetch(`${API_BASE}/orders`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        symbol: order.symbol,
-        side: order.side,
-        type: order.type || 'market',
-        quantity: order.quantity,
-        price: order.price
-      })
+function normalizePortfolio(data = {}) {
+  const raw = data.portfolio || data
+  const positions = {}
+
+  if (Array.isArray(raw.positions)) {
+    raw.positions.forEach(position => {
+      positions[position.symbol] = {
+        quantity: Number(position.quantity),
+        averageCost: Number(position.average_cost ?? position.averageCost)
+      }
     })
-    
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.error || `Order failed: ${response.status}`)
-    }
-    
-    return await response.json()
-  } catch (error) {
-    console.error('[API] postOrder error:', error)
-    throw error
+  } else if (raw.positions && typeof raw.positions === 'object') {
+    Object.assign(positions, raw.positions)
+  }
+
+  return {
+    cash: Number(raw.cash_balance ?? raw.cash ?? 0),
+    positions,
+    createdAt: raw.created_at ?? raw.createdAt ?? null,
+    resetAt: raw.reset_at ?? raw.resetAt ?? null
   }
 }
 
-/**
- * Fetch pending orders from server
- * @returns {Promise<array>}
- */
-export async function getOrders() {
-  try {
-    const response = await fetch(`${API_BASE}/orders?status=pending`)
-    if (!response.ok) {
-      throw new Error(`Failed to fetch orders: ${response.status}`)
-    }
-    const data = await response.json()
-    return data.orders || []
-  } catch (error) {
-    console.error('[API] getOrders error:', error)
-    throw error
+export async function getPortfolio() {
+  return normalizePortfolio(await request('/portfolio'))
+}
+
+export async function resetPortfolio() {
+  const data = await request('/portfolio/reset', { method: 'POST' })
+  return { ...data, portfolio: normalizePortfolio(data) }
+}
+
+export async function postOrder(order) {
+  const data = await request('/orders', {
+    method: 'POST',
+    body: JSON.stringify({
+      symbol: order.symbol,
+      side: order.side,
+      type: order.type || 'market',
+      quantity: order.quantity,
+      ...(order.type !== 'market' ? { price: order.price } : {})
+    })
+  })
+
+  return {
+    ...data,
+    portfolio: data.portfolio ? normalizePortfolio(data.portfolio) : null
   }
 }
 
-/**
- * Fetch transaction history from server
- * @returns {Promise<array>}
- */
+export async function getOrders(status = 'pending') {
+  const suffix = status ? `?status=${encodeURIComponent(status)}` : ''
+  const data = await request(`/orders${suffix}`)
+  return data.orders || []
+}
+
+export async function cancelOrder(orderId) {
+  return request(`/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE' })
+}
+
 export async function getTransactions() {
-  try {
-    const response = await fetch(`${API_BASE}/transactions`)
-    if (!response.ok) {
-      throw new Error(`Failed to fetch transactions: ${response.status}`)
-    }
-    const data = await response.json()
-    return data.transactions || []
-  } catch (error) {
-    console.error('[API] getTransactions error:', error)
-    throw error
-  }
+  const data = await request('/transactions')
+  return data.transactions || []
 }
+
+export async function getQuote(symbol) {
+  return request(`/stocks/${encodeURIComponent(symbol)}/quote`)
+}
+
+export async function getTimeMachineStatus() {
+  return request('/timemachine/status')
+}
+
+export async function setTimeMachine({ mode, datetime }) {
+  return request('/timemachine/set', {
+    method: 'POST',
+    body: JSON.stringify({ mode, ...(datetime ? { datetime } : {}) })
+  })
+}
+
+export async function setTimeMachineSpeed(value, unit) {
+  return request('/timemachine/speed', {
+    method: 'POST',
+    body: JSON.stringify({ value, unit })
+  })
+}
+
+export async function pauseTimeMachine() {
+  return request('/timemachine/pause', { method: 'POST' })
+}
+
+export async function resumeTimeMachine() {
+  return request('/timemachine/resume', { method: 'POST' })
+}
+
+export async function tickTimeMachine() {
+  return request('/timemachine/tick', { method: 'POST' })
+}
+
+export async function createBacktest(input) {
+  const response = await request('/backtests', {
+    method: 'POST',
+    body: JSON.stringify(input)
+  })
+  return response.data.run
+}
+
+export async function getBacktest(runId) {
+  const response = await request(`/backtests/${encodeURIComponent(runId)}`)
+  return response.data.run
+}
+
+export async function listBacktests(limit = 20) {
+  const response = await request(`/backtests?limit=${encodeURIComponent(limit)}`)
+  return response.data.runs
+}
+
+export async function getBacktestReport(runId) {
+  const response = await request(`/backtests/${encodeURIComponent(runId)}/report`)
+  return response.data.report
+}
+
+export async function validateStrategySource(source) {
+  const response = await request('/strategies/validate', {
+    method: 'POST',
+    body: JSON.stringify({ source })
+  })
+  return response.data.compilation
+}
+
+export async function saveStrategySource(source) {
+  const response = await request('/strategies', {
+    method: 'POST',
+    body: JSON.stringify({ source })
+  })
+  return response.data
+}
+
+export async function listStrategies() {
+  const response = await request('/strategies')
+  return response.data.strategies
+}
+
+export async function getStrategy(strategyId) {
+  const response = await request(`/strategies/${encodeURIComponent(strategyId)}`)
+  return response.data.strategy
+}
+
+export async function getStrategyVersion(strategyId, version) {
+  const response = await request(`/strategies/${encodeURIComponent(strategyId)}/versions/${encodeURIComponent(version)}`)
+  return response.data.strategy
+}
+
+export async function runSavedStrategy(strategyId, version, input) {
+  const response = await request(`/strategies/${encodeURIComponent(strategyId)}/versions/${encodeURIComponent(version)}/backtests`, {
+    method: 'POST',
+    body: JSON.stringify(input)
+  })
+  return response.data.run
+}
+
+export async function reproduceBacktest(runId) {
+  const response = await request(`/backtests/${encodeURIComponent(runId)}/reproduce`, { method: 'POST' })
+  return response.data.run
+}
+
+export { normalizePortfolio }

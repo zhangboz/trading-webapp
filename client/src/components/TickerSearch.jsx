@@ -1,139 +1,214 @@
-import { useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 
 const API_BASE = '/api'
+const SEARCH_DELAY_MS = 300
 
 function TickerSearch({ onSelectStock }) {
+  const inputId = useId()
+  const listboxId = useId()
+  const statusId = useId()
   const [query, setQuery] = useState('')
   const [results, setResults] = useState([])
   const [loading, setLoading] = useState(false)
   const [searched, setSearched] = useState(false)
-  const [rateLimited, setRateLimited] = useState(false)
-  const [rateLimitHint, setRateLimitHint] = useState('')
+  const [message, setMessage] = useState('')
+  const [activeIndex, setActiveIndex] = useState(-1)
 
-  const handleSearch = async (e) => {
-    const value = e.target.value.toUpperCase()
-    setQuery(value)
+  const normalizedQuery = query.trim().toUpperCase()
+  const showManualEntry = searched && normalizedQuery && results.length === 0
+  const optionCount = results.length + (showManualEntry ? 1 : 0)
+  const isExpanded = optionCount > 0
 
-    if (value.length < 1) {
+  useEffect(() => {
+    if (!normalizedQuery) {
       setResults([])
       setSearched(false)
-      setRateLimited(false)
-      return
-    }
-
-    setLoading(true)
-    setSearched(true)
-    setRateLimited(false)
-
-    try {
-      const res = await fetch(`${API_BASE}/stocks/search?q=${encodeURIComponent(value)}`)
-      const data = await res.json()
-      setResults(data.results || [])
-      
-      // Handle rate limit response
-      if (data.rateLimited) {
-        setRateLimited(true)
-        setRateLimitHint(data.hint || 'API rate limited. Try again later.')
-      }
-    } catch (err) {
-      console.error('Search error:', err)
-      setResults([])
-    } finally {
       setLoading(false)
+      setMessage('')
+      setActiveIndex(-1)
+      return undefined
     }
-  }
 
-  const handleSelect = (stock) => {
-    onSelectStock(stock)
+    const controller = new AbortController()
+    const timeoutId = window.setTimeout(async () => {
+      setLoading(true)
+      setSearched(false)
+      setMessage('')
+
+      try {
+        const response = await fetch(
+          `${API_BASE}/stocks/search?q=${encodeURIComponent(normalizedQuery)}`,
+          { signal: controller.signal }
+        )
+        const data = await response.json().catch(() => ({}))
+
+        if (!response.ok) {
+          const fallback = response.status === 429
+            ? 'Search is temporarily rate-limited.'
+            : 'Ticker search is unavailable.'
+          throw new Error(data.error || data.message || fallback)
+        }
+
+        const nextResults = Array.isArray(data.results) ? data.results : []
+        setResults(nextResults)
+        setSearched(true)
+        setActiveIndex(0)
+
+        if (data.rateLimited) {
+          setMessage(data.hint || 'Search is temporarily rate-limited. You can still use the ticker directly.')
+          setResults([])
+        } else if (nextResults.length === 0) {
+          setMessage(`No matches found. Use ${normalizedQuery} directly if it is a valid ticker.`)
+        }
+      } catch (error) {
+        if (error.name === 'AbortError') return
+        setResults([])
+        setSearched(true)
+        setActiveIndex(0)
+        const detail = error.message || 'Ticker search failed.'
+        setMessage(`${detail} You can still use ${normalizedQuery} directly.`)
+      } finally {
+        if (!controller.signal.aborted) setLoading(false)
+      }
+    }, SEARCH_DELAY_MS)
+
+    return () => {
+      window.clearTimeout(timeoutId)
+      controller.abort()
+    }
+  }, [normalizedQuery])
+
+  const options = useMemo(() => {
+    const stockOptions = results.map((stock) => ({ type: 'stock', stock }))
+    if (showManualEntry) stockOptions.push({ type: 'manual' })
+    return stockOptions
+  }, [results, showManualEntry])
+
+  const clearSearch = () => {
     setQuery('')
     setResults([])
     setSearched(false)
-    setRateLimited(false)
+    setMessage('')
+    setActiveIndex(-1)
   }
 
-  // Allow manual entry when rate limited or no results
-  const handleManualEntry = () => {
-    if (query && query.length >= 1) {
-      // Create a synthetic stock object for manual entry
-      handleSelect({
-        symbol: query.toUpperCase(),
-        name: query.toUpperCase(),
-        exchange: 'Manual Entry'
-      })
+  const selectStock = async (stock) => {
+    try {
+      await onSelectStock(stock)
+      clearSearch()
+    } catch (error) {
+      setMessage(error.message || `Could not load ${stock.symbol}.`)
     }
   }
 
-  // Handle Enter key for manual entry
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter' && query && query.length >= 1) {
-      // If we have results, select the first one
-      if (results.length > 0) {
-        handleSelect(results[0])
-      } else {
-        // Otherwise, try manual entry
-        handleManualEntry()
-      }
+  const selectManualEntry = () => {
+    if (!normalizedQuery) return
+    selectStock({
+      symbol: normalizedQuery,
+      name: normalizedQuery,
+      exchange: 'Manual entry'
+    })
+  }
+
+  const chooseOption = (index) => {
+    const option = options[index]
+    if (!option) return
+    if (option.type === 'stock') selectStock(option.stock)
+    else selectManualEntry()
+  }
+
+  const handleKeyDown = (event) => {
+    if (event.key === 'ArrowDown' && optionCount > 0) {
+      event.preventDefault()
+      setActiveIndex((current) => (current + 1 + optionCount) % optionCount)
+    } else if (event.key === 'ArrowUp' && optionCount > 0) {
+      event.preventDefault()
+      setActiveIndex((current) => (current - 1 + optionCount) % optionCount)
+    } else if (event.key === 'Enter' && normalizedQuery && !loading) {
+      event.preventDefault()
+      if (optionCount > 0) chooseOption(activeIndex >= 0 ? activeIndex : 0)
+      else selectManualEntry()
+    } else if (event.key === 'Escape') {
+      setResults([])
+      setSearched(false)
+      setMessage('')
+      setActiveIndex(-1)
     }
   }
 
   return (
-    <div className="card">
-      <div className="card-title">Ticker Search</div>
+    <section className="card search-card" aria-labelledby={`${inputId}-title`}>
+      <h2 className="card-title" id={`${inputId}-title`}>Ticker search</h2>
       <div className="search-container">
+        <label className="sr-only" htmlFor={inputId}>Search by company name or ticker symbol</label>
         <input
-          type="text"
+          id={inputId}
+          type="search"
           className="search-input"
-          placeholder="Search (e.g., AAPL, MSFT)"
+          placeholder="Try AAPL or Microsoft"
           value={query}
-          onChange={handleSearch}
+          onChange={(event) => {
+            setQuery(event.target.value.toUpperCase())
+            setResults([])
+            setSearched(false)
+            setMessage('')
+            setActiveIndex(-1)
+          }}
           onKeyDown={handleKeyDown}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-controls={listboxId}
+          aria-expanded={isExpanded}
+          aria-activedescendant={activeIndex >= 0 && isExpanded ? `${listboxId}-option-${activeIndex}` : undefined}
+          aria-describedby={statusId}
+          autoComplete="off"
+          spellCheck="false"
         />
-        
-        {loading && <div className="loading-text">Searching...</div>}
-        
-        {results.length > 0 && (
-          <div className="search-results">
-            {results.map((stock, i) => (
-              <div 
-                key={i} 
-                className="search-result-item"
-                onClick={() => handleSelect(stock)}
-              >
-                <div className="symbol">{stock.symbol}</div>
-                <div className="name">{stock.name}</div>
-                {stock.exchange && <div className="exchange">{stock.exchange}</div>}
-              </div>
+
+        <div id={statusId} className="search-status" aria-live="polite">
+          {loading ? 'Searching…' : message}
+        </div>
+
+        {isExpanded && (
+          <ul id={listboxId} className="search-results" role="listbox" aria-label="Ticker results">
+            {results.map((stock, index) => (
+              <li key={`${stock.symbol}-${stock.exchange || index}`} role="presentation">
+                <button
+                  id={`${listboxId}-option-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={activeIndex === index}
+                  className={`search-result-item ${activeIndex === index ? 'active' : ''}`}
+                  onMouseEnter={() => setActiveIndex(index)}
+                  onClick={() => selectStock(stock)}
+                >
+                  <span className="symbol">{stock.symbol}</span>
+                  <span className="name">{stock.name || stock.symbol}</span>
+                  {stock.exchange && <span className="exchange">{stock.exchange}</span>}
+                </button>
+              </li>
             ))}
-          </div>
-        )}
 
-        {rateLimited && (
-          <div 
-            className="search-result-item" 
-            style={{ color: '#f59e0b', cursor: 'pointer' }}
-            onClick={handleManualEntry}
-          >
-            <div className="symbol">⏎ {query}</div>
-            <div className="name" style={{ fontSize: '0.85em' }}>
-              Press Enter or click to use "{query}" directly
-            </div>
-          </div>
-        )}
-
-        {!loading && searched && query && results.length === 0 && !rateLimited && (
-          <div 
-            className="search-result-item" 
-            style={{ cursor: 'pointer', opacity: 0.7 }}
-            onClick={handleManualEntry}
-          >
-            <div className="symbol">⏎ {query}</div>
-            <div className="name" style={{ fontSize: '0.85em' }}>
-              No results. Press Enter to try "{query}" directly
-            </div>
-          </div>
+            {showManualEntry && (
+              <li role="presentation">
+                <button
+                  id={`${listboxId}-option-${results.length}`}
+                  type="button"
+                  role="option"
+                  aria-selected={activeIndex === results.length}
+                  className={`search-result-item manual-entry ${activeIndex === results.length ? 'active' : ''}`}
+                  onMouseEnter={() => setActiveIndex(results.length)}
+                  onClick={selectManualEntry}
+                >
+                  <span className="symbol">Use {normalizedQuery}</span>
+                  <span className="name">Continue with this ticker directly</span>
+                </button>
+              </li>
+            )}
+          </ul>
         )}
       </div>
-    </div>
+    </section>
   )
 }
 

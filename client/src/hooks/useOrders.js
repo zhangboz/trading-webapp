@@ -1,121 +1,48 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { cancelOrder as cancelServerOrder, getOrders } from '../services/api'
 
-const STORAGE_KEY = 'pending_orders'
-
-/**
- * In-memory pending orders (limit/stop orders)
- * Persists in SessionStorage (survives refresh, cleared on tab close)
- */
 export function useOrders() {
-  // Load from SessionStorage
-  const loadState = () => {
+  const [orders, setOrders] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+  const [cancellingId, setCancellingId] = useState(null)
+
+  const refresh = useCallback(async () => {
     try {
-      const saved = sessionStorage.getItem(STORAGE_KEY)
-      if (saved) {
-        return JSON.parse(saved)
-      }
-    } catch (e) {
-      console.error('Failed to load orders:', e)
+      setError(null)
+      const records = await getOrders('pending')
+      setOrders(records)
+      return records
+    } catch (requestError) {
+      setError(requestError.message)
+      throw requestError
+    } finally {
+      setLoading(false)
     }
-    return []
-  }
+  }, [])
 
-  const [orders, setOrders] = useState(loadState)
-
-  // Persist to SessionStorage
   useEffect(() => {
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(orders))
-  }, [orders])
+    refresh().catch(() => {})
+  }, [refresh])
 
-  /**
-   * Add a pending order
-   */
-  const addOrder = useCallback((order) => {
-    const record = {
-      id: Date.now(),
-      ...order,
-      status: 'pending',
-      createdAt: new Date().toISOString()
+  const cancelOrder = useCallback(async orderId => {
+    setCancellingId(orderId)
+    try {
+      await cancelServerOrder(orderId)
+      await refresh()
+    } finally {
+      setCancellingId(null)
     }
-    setOrders(prev => [...prev, record])
-    return record
-  }, [])
-
-  /**
-   * Cancel an order
-   */
-  const cancelOrder = useCallback((orderId) => {
-    setOrders(prev => prev.filter(o => o.id !== orderId))
-  }, [])
-
-  /**
-   * Execute an order and remove from pending
-   */
-  const executeOrder = useCallback((orderId) => {
-    const order = orders.find(o => o.id === orderId)
-    if (!order) return null
-
-    // Remove from pending
-    setOrders(prev => prev.filter(o => o.id !== orderId))
-
-    return order
-  }, [orders])
-
-  /**
-   * Check all pending orders against current prices
-   * Should be called during TimeMachine playback
-   */
-  const checkOrders = useCallback((symbol, price) => {
-    const triggeredOrders = orders.filter(order => {
-      if (order.symbol !== symbol) return false
-      if (order.status !== 'pending') return false
-
-      // Limit buy: price drops to or below limit price
-      if (order.type === 'limit' && order.side === 'buy') {
-        return price <= order.price
-      }
-      // Limit sell: price rises to or above limit price
-      if (order.type === 'limit' && order.side === 'sell') {
-        return price >= order.price
-      }
-      // Stop buy: price rises to or above stop price
-      if (order.type === 'stop' && order.side === 'buy') {
-        return price >= order.price
-      }
-      // Stop sell: price drops to or below stop price
-      if (order.type === 'stop' && order.side === 'sell') {
-        return price <= order.price
-      }
-
-      return false
-    })
-
-    return triggeredOrders
-  }, [orders])
-
-  /**
-   * Get all pending orders
-   */
-  const getPendingOrders = useCallback(() => {
-    return orders.filter(o => o.status === 'pending')
-  }, [orders])
-
-  /**
-   * Clear all orders
-   */
-  const clearAll = useCallback(() => {
-    setOrders([])
-    sessionStorage.removeItem(STORAGE_KEY)
-  }, [])
+  }, [refresh])
 
   return {
     orders,
-    addOrder,
+    loading,
+    error,
+    cancellingId,
+    refresh,
     cancelOrder,
-    executeOrder,
-    checkOrders,
-    getPendingOrders,
-    clearAll
+    getPendingOrders: () => orders
   }
 }
 
