@@ -1,4 +1,5 @@
 const DEMO_DATA_VERSION = 2;
+const { sessionForDate } = require('./marketSessionCalendar');
 
 // Fixed salts give each symbol an independent, reproducible stream and keep the
 // three-year sample representative rather than selecting an extreme random path.
@@ -249,8 +250,7 @@ function generateDemoCandles({
       cursor <= end;
       cursor.setUTCDate(cursor.getUTCDate() + 1)
     ) {
-      const weekday = cursor.getUTCDay();
-      if (weekday === 0 || weekday === 6) continue;
+      if (!sessionForDate(isoDate(cursor)).isOpen) continue;
 
       const candle = makeCandle(
         stock,

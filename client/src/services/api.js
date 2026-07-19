@@ -214,10 +214,22 @@ export async function listExperiments(limit = 30) {
   return response.data.experiments
 }
 
-export async function getExperiment(experimentId, includeEvaluations = false) {
-  const suffix = includeEvaluations ? '?evaluations=full' : ''
-  const response = await request(`/experiments/${encodeURIComponent(experimentId)}${suffix}`)
+export async function getExperiment(experimentId) {
+  const response = await request(`/experiments/${encodeURIComponent(experimentId)}`)
   return response.data.experiment
+}
+
+export async function getExperimentStatus(experimentId) {
+  const response = await request(`/experiments/${encodeURIComponent(experimentId)}/status`)
+  return response.data.experiment
+}
+
+export async function listExperimentEvaluations(experimentId, { page = 1, limit = 25, role = '', fold = '' } = {}) {
+  const query = new URLSearchParams({ page: String(page), limit: String(limit) })
+  if (role) query.set('role', role)
+  if (fold) query.set('fold', String(fold))
+  const response = await request(`/experiments/${encodeURIComponent(experimentId)}/evaluations?${query}`)
+  return response.data.page
 }
 
 export async function cancelExperiment(experimentId) {

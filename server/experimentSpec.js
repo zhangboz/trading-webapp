@@ -220,7 +220,9 @@ function createExperimentSpec(input, { compiled, strategy, marketData, createdAt
       timeframe: marketData.timeframe,
       firstTimestamp: marketData.firstTimestamp,
       lastTimestamp: marketData.lastTimestamp,
-      barCount: marketData.barCount
+      barCount: marketData.barCount,
+      dataset: marketData.dataset || null,
+      qualityStatus: marketData.qualityReport?.status || null
     },
     startingCash,
     searchSpace: { dimensions: grid.dimensions, candidateCount: grid.candidateCount },

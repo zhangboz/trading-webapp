@@ -2592,6 +2592,7 @@ select:disabled {
 
 .experiment-warning-panel article { display: grid; gap: 5px; margin-top: 10px; padding: 12px 14px; border-left: 3px solid #d29922; border-radius: 8px; background: rgba(210, 153, 34, 0.08); }
 .experiment-warning-panel article strong { color: #f2cc60; font-size: 0.78rem; }
+.experiment-warning-panel .warning-scope { width: fit-content; padding: 3px 7px; border: 1px solid rgba(210, 153, 34, 0.35); border-radius: 999px; color: #f5d687; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
 .experiment-warning-panel article p { margin: 0; }
 .experiment-warning-panel article code { color: var(--text-muted); font-size: 0.7rem; overflow-wrap: anywhere; }
 
@@ -2625,6 +2626,9 @@ select:disabled {
 .experiment-detail-grid dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .evaluation-links { max-height: 320px; overflow: auto; padding-left: 20px; }
 .evaluation-links a { color: #79c0ff; }
+.experiment-pagination { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
+.experiment-pagination button { min-width: 86px; }
+.experiment-pagination span { color: var(--text-muted); font-size: 0.78rem; }
 
 @media (max-width: 1100px) {
   .experiment-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

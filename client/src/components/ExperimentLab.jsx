@@ -4,7 +4,9 @@ import {
   createExperiment,
   getExperiment,
   getExperimentReport,
+  getExperimentStatus,
   getStrategyVersion,
+  listExperimentEvaluations,
   listExperiments,
   listStrategies,
   previewExperiment
@@ -141,13 +143,50 @@ function CandidateEvidence({ result, spec }) {
   )
 }
 
+function warningScopeLabel(scope = {}) {
+  const labels = {
+    'selected-result': 'Selected result',
+    'individual-candidate': 'Individual candidate',
+    'selected-cost-stress': 'Selected cost stress',
+    'aggregate-out-of-sample': 'Aggregate out-of-sample',
+    'aggregate-cost-stress': 'Aggregate cost stress',
+    'fold-validation': 'Fold validation',
+    'fold-selection': 'Fold selection',
+    'fold-training-candidate': 'Fold training candidate',
+    'fold-cost-stress': 'Fold cost stress',
+    'locked-test': 'Locked test',
+    'locked-test-cost-stress': 'Locked-test cost stress',
+    'experiment-protocol': 'Experiment protocol'
+  }
+  const suffix = [scope.fold ? `fold ${scope.fold}` : '', scope.candidateIndex != null ? `candidate ${scope.candidateIndex}` : ''].filter(Boolean).join(' · ')
+  return `${labels[scope.kind] || scope.kind || 'Unspecified scope'}${suffix ? ` · ${suffix}` : ''}`
+}
+
+function ChildEvaluationPager({ experimentId, total }) {
+  const [pageData, setPageData] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
+  const load = async page => {
+    setLoading(true)
+    setError(null)
+    try { setPageData(await listExperimentEvaluations(experimentId, { page, limit: 25 })) } catch (requestError) { setError(requestError.message) } finally { setLoading(false) }
+  }
+  return <details onToggle={event => { if (event.currentTarget.open && !pageData && !loading) load(1) }}>
+    <summary>Child evaluations ({total})</summary>
+    {loading && <p>Loading one bounded page…</p>}
+    {error && <div className="error-message">{error}</div>}
+    {pageData && <>
+      <ul className="evaluation-links">{pageData.items.map(item => <li key={item.id}><a href={`/api/experiments/${encodeURIComponent(experimentId)}/evaluations/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id} · {item.role}{item.fold ? ` · fold ${item.fold}` : ''}</a></li>)}</ul>
+      <div className="experiment-pagination"><button type="button" disabled={!pageData.hasPrevious || loading} onClick={() => load(pageData.page - 1)}>Previous</button><span>Page {pageData.page} of {Math.max(1, pageData.totalPages)}</span><button type="button" disabled={!pageData.hasNext || loading} onClick={() => load(pageData.page + 1)}>Next</button></div>
+    </>}
+  </details>
+}
+
 function ExperimentResult({ experiment, report, source }) {
   const result = experiment.result
   const spec = experiment.spec
   const headline = result.outOfSample?.metrics || result.selected?.metrics || null
-  const selectedEvaluation = experiment.evaluations?.find(item => item.id === result.selected?.evaluationId)
-    || experiment.evaluations?.find(item => item.role === 'validation-selected')
-  const equity = result.outOfSample?.histories?.equity || selectedEvaluation?.histories?.equity || []
+  const equity = result.outOfSample?.histories?.equity || result.selected?.histories?.equity || []
   return (
     <div className="experiment-result-stack">
       <section className="experiment-result-hero">
@@ -161,7 +200,7 @@ function ExperimentResult({ experiment, report, source }) {
 
       <section className="experiment-warning-panel" aria-labelledby="robustness-warnings">
         <div className="section-heading-inline"><div><p className="card-title">Evidence checks</p><h3 id="robustness-warnings">Robustness warnings</h3></div><span className="count-badge">{result.warnings.length}</span></div>
-        {result.warnings.length ? result.warnings.map(warning => <article key={`${warning.code}-${JSON.stringify(warning.evidence)}`}><strong>{warning.code.replaceAll('_', ' ')}</strong><p>{warning.message}</p><code>{JSON.stringify(warning.evidence || {})}</code></article>) : <p>No generated warning. That does not establish future performance.</p>}
+        {result.warnings.length ? result.warnings.map(warning => <article key={`${warning.code}-${JSON.stringify(warning.scope)}-${JSON.stringify(warning.evidence)}`}><span className="warning-scope">{warningScopeLabel(warning.scope)}</span><strong>{warning.code.replaceAll('_', ' ')}</strong><p>{warning.message}</p><code>{JSON.stringify(warning.evidence || {})}</code></article>) : <p>No generated warning. That does not establish future performance.</p>}
       </section>
 
       <CandidateEvidence result={result} spec={spec} />
@@ -184,7 +223,7 @@ function ExperimentResult({ experiment, report, source }) {
         <details open><summary>Exact research identity</summary><dl><dt>Strategy source hash</dt><dd><code>{spec.strategy.contentHash}</code></dd><dt>Canonical AST hash</dt><dd><code>{spec.strategy.astHash}</code></dd><dt>Dataset snapshot</dt><dd><code>{spec.marketData.snapshotId}</code></dd><dt>Dataset hash</dt><dd><code>{spec.marketData.hash}</code></dd><dt>Experiment spec hash</dt><dd><code>{spec.hash}</code></dd></dl></details>
         <details><summary>Strategy source</summary><pre>{source?.source || 'Source unavailable.'}</pre></details>
         <details><summary>Settings and immutable spec</summary><pre>{JSON.stringify(spec, null, 2)}</pre></details>
-        <details><summary>Child evaluations ({experiment.evaluations?.length || result.evaluationCount})</summary><ul className="evaluation-links">{(experiment.evaluations || []).map(item => <li key={item.id}><a href={`/api/experiments/${encodeURIComponent(experiment.id)}/evaluations/${encodeURIComponent(item.id)}`} target="_blank" rel="noreferrer">{item.id} · {item.role}{item.fold ? ` · fold ${item.fold}` : ''}</a></li>)}</ul></details>
+        <ChildEvaluationPager experimentId={experiment.id} total={result.evaluationCount} />
         <details><summary>Raw JSON</summary><pre>{JSON.stringify(result, null, 2)}</pre></details>
         <details><summary>Markdown report</summary><pre>{report?.markdown || 'Report unavailable.'}</pre></details>
       </section>
@@ -200,18 +239,21 @@ function ExperimentDetail({ experimentId, navigate }) {
 
   const refresh = useCallback(async () => {
     try {
-      const current = await getExperiment(experimentId, true)
-      setExperiment(current)
+      const status = await getExperimentStatus(experimentId)
+      setExperiment(status)
       setError(null)
-      if (current.state === 'completed') {
-        const [nextReport, nextSource] = await Promise.all([
+      if (status.state === 'completed') {
+        const [current, nextReport] = await Promise.all([
+          getExperiment(experimentId),
           getExperimentReport(experimentId),
-          getStrategyVersion(current.spec.strategy.id, current.spec.strategy.version)
         ])
+        const nextSource = await getStrategyVersion(current.spec.strategy.id, current.spec.strategy.version)
+        setExperiment(current)
         setReport(nextReport)
         setSource(nextSource)
+        return current
       }
-      return current
+      return status
     } catch (requestError) {
       setError(requestError.message)
       return null

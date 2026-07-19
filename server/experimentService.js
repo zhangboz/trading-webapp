@@ -9,6 +9,13 @@ const { createExperimentSpec, workloadPreview } = require('./experimentSpec');
 
 const EXPERIMENT_RECORD_VERSION = 1;
 const TERMINAL_STATES = new Set(['completed', 'failed', 'cancelled']);
+const EXPERIMENT_STATUS_COLUMNS = `
+  id, record_version, spec_id, spec_hash, state, total_evaluations,
+  completed_evaluations, progress_percentage, current_work_json,
+  created_at, updated_at, started_at, completed_at, cancel_requested_at,
+  recovery_count, reproduced_from_experiment_id,
+  failure_code, failure_message, failure_details_json
+`;
 
 function parseJson(value, fallback = null) {
   if (value == null || value === '') return fallback;
@@ -48,7 +55,7 @@ function experimentMarkdown(report) {
   );
   lines.push('## Robustness warnings', '');
   if (!result.warnings.length) lines.push('- No generated warning. This does not establish future performance.');
-  for (const warning of result.warnings) lines.push(`- **${warning.code}**: ${warning.message} Evidence: \`${JSON.stringify(warning.evidence || {})}\``);
+  for (const warning of result.warnings) lines.push(`- **${warning.code}** [${warning.scope?.kind || 'unspecified-scope'}]: ${warning.message} Evidence: \`${JSON.stringify(warning.evidence || {})}\``);
   lines.push(
     '',
     '## Interpretation boundary',
@@ -115,6 +122,26 @@ function serializeEvaluation(row) {
   });
 }
 
+function serializeEvaluationSummary(row) {
+  if (!row) return null;
+  const prefix = `${row.experiment_id}_`;
+  return {
+    contract: 'ExperimentEvaluationSummary',
+    version: 1,
+    id: String(row.id).startsWith(prefix) ? String(row.id).slice(prefix.length) : String(row.id),
+    sequence: Number(row.sequence),
+    role: row.role,
+    fold: row.fold == null ? null : Number(row.fold),
+    candidateIndex: row.candidate_index == null ? null : Number(row.candidate_index),
+    parameters: parseJson(row.parameters_json, {}),
+    executionProfile: parseJson(row.execution_profile_json, null),
+    data: parseJson(row.data_json, null),
+    metrics: parseJson(row.metrics_json, null),
+    warnings: parseJson(row.warnings_json, []),
+    createdAt: row.created_at
+  };
+}
+
 function createExperimentService({
   queryAll,
   queryOne,
@@ -140,17 +167,69 @@ function createExperimentService({
     if (!row) throw new ServiceError(404, 'EXPERIMENT_NOT_FOUND', `Experiment ${id} was not found`);
     const experiment = serializeExperiment(row, options);
     experiment.spec = getSpec(row.spec_id).spec;
-    if (options.includeEvaluations) {
-      experiment.evaluations = queryAll('SELECT * FROM experiment_evaluations WHERE experiment_id = ? ORDER BY sequence ASC', [id]).map(serializeEvaluation);
-    }
     return experiment;
+  }
+
+  function getExperimentStatus(id) {
+    const row = queryOne(`SELECT ${EXPERIMENT_STATUS_COLUMNS} FROM experiments WHERE id = ?`, [id]);
+    if (!row) throw new ServiceError(404, 'EXPERIMENT_NOT_FOUND', `Experiment ${id} was not found`);
+    return serializeExperiment(row, { includeResult: false });
+  }
+
+  function listEvaluationSummaries(experimentId, { page = 1, limit = 25, role = null, fold = null } = {}) {
+    getExperimentStatus(experimentId);
+    const normalizedPage = Number(page);
+    const normalizedLimit = Number(limit);
+    if (!Number.isInteger(normalizedPage) || normalizedPage < 1) {
+      throw new ServiceError(400, 'INVALID_EVALUATION_PAGE', 'Evaluation page must be a positive integer');
+    }
+    if (!Number.isInteger(normalizedLimit) || normalizedLimit < 1 || normalizedLimit > 100) {
+      throw new ServiceError(400, 'INVALID_EVALUATION_PAGE_SIZE', 'Evaluation page size must be an integer from 1 to 100');
+    }
+    const normalizedRole = role == null || role === '' ? null : String(role);
+    if (normalizedRole && !/^[a-z][a-z0-9-]{0,63}$/.test(normalizedRole)) {
+      throw new ServiceError(400, 'INVALID_EVALUATION_ROLE', 'Evaluation role filter is invalid');
+    }
+    const normalizedFold = fold == null || fold === '' ? null : Number(fold);
+    if (normalizedFold != null && (!Number.isInteger(normalizedFold) || normalizedFold < 1)) {
+      throw new ServiceError(400, 'INVALID_EVALUATION_FOLD', 'Evaluation fold filter must be a positive integer');
+    }
+    const clauses = ['experiment_id = ?'];
+    const params = [experimentId];
+    if (normalizedRole) { clauses.push('role = ?'); params.push(normalizedRole); }
+    if (normalizedFold != null) { clauses.push('fold = ?'); params.push(normalizedFold); }
+    const where = clauses.join(' AND ');
+    const total = Number(queryOne(`SELECT COUNT(*) AS count FROM experiment_evaluations WHERE ${where}`, params)?.count || 0);
+    const offset = (normalizedPage - 1) * normalizedLimit;
+    const rows = queryAll(`
+      SELECT id, experiment_id, sequence, role, fold, candidate_index,
+             parameters_json, execution_profile_json, data_json, metrics_json,
+             warnings_json, created_at
+      FROM experiment_evaluations
+      WHERE ${where}
+      ORDER BY sequence ASC
+      LIMIT ? OFFSET ?
+    `, [...params, normalizedLimit, offset]);
+    return {
+      contract: 'ExperimentEvaluationPage',
+      version: 1,
+      experimentId,
+      page: normalizedPage,
+      pageSize: normalizedLimit,
+      total,
+      totalPages: Math.ceil(total / normalizedLimit),
+      hasPrevious: normalizedPage > 1,
+      hasNext: offset + rows.length < total,
+      filters: { role: normalizedRole, fold: normalizedFold },
+      items: rows.map(serializeEvaluationSummary)
+    };
   }
 
   function listExperiments({ limit = 20, state = null } = {}) {
     const normalizedLimit = Math.min(100, Math.max(1, Number(limit) || 20));
     const rows = state
-      ? queryAll('SELECT * FROM experiments WHERE state = ? ORDER BY created_at DESC, id DESC LIMIT ?', [state, normalizedLimit])
-      : queryAll('SELECT * FROM experiments ORDER BY created_at DESC, id DESC LIMIT ?', [normalizedLimit]);
+      ? queryAll(`SELECT ${EXPERIMENT_STATUS_COLUMNS} FROM experiments WHERE state = ? ORDER BY created_at DESC, id DESC LIMIT ?`, [state, normalizedLimit])
+      : queryAll(`SELECT ${EXPERIMENT_STATUS_COLUMNS} FROM experiments ORDER BY created_at DESC, id DESC LIMIT ?`, [normalizedLimit]);
     return rows.map(row => {
       const item = serializeExperiment(row, { includeResult: false });
       item.spec = getSpec(row.spec_id).spec;
@@ -166,7 +245,7 @@ function createExperimentService({
     const strategy = backtestService.getStrategyVersion(strategyId, strategyVersion);
     const compilation = compileOrThrow(strategy.source, { language: strategy.language, languageVersion: strategy.languageVersion });
     if (compilation.sourceHash !== strategy.contentHash || compilation.astHash !== strategy.astHash) throw new ServiceError(500, 'STRATEGY_SNAPSHOT_INTEGRITY_FAILED', 'Saved strategy hashes do not match its source');
-    const marketData = backtestService.resolveMarketDataSnapshot(rawInput);
+    const marketData = backtestService.resolveExplicitMarketDataSnapshot(rawInput).snapshot;
     return { strategy, compilation, marketData };
   }
 
@@ -517,7 +596,9 @@ function createExperimentService({
     createExperiment,
     getEvaluation,
     getExperiment,
+    getExperimentStatus,
     getExperimentReport,
+    listEvaluationSummaries,
     listExperiments,
     previewExperiment,
     reproduceExperiment,
@@ -533,5 +614,6 @@ module.exports = {
   createExperimentService,
   experimentMarkdown,
   serializeEvaluation,
+  serializeEvaluationSummary,
   serializeExperiment
 };

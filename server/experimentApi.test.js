@@ -40,7 +40,7 @@ async function json(route, options) {
 
 async function waitFor(id) {
   for (let attempt = 0; attempt < 400; attempt += 1) {
-    const { payload } = await json(`/api/experiments/${id}`);
+    const { payload } = await json(`/api/experiments/${id}/status`);
     const experiment = payload.data.experiment;
     if (['completed', 'failed', 'cancelled'].includes(experiment.state)) return experiment;
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -81,12 +81,24 @@ test('capability and experiment APIs share durable services from preview through
   const completed = await waitFor(created.id);
   assert.equal(completed.state, 'completed');
   assert.equal(completed.progress.completedEvaluations, 5);
-  assert.equal(completed.result.leaderboard.length, 4);
+  assert.equal(Object.hasOwn(completed, 'result'), false);
+  assert.equal(JSON.stringify(completed).length < 2000, true);
 
-  const details = await json(`/api/experiments/${created.id}?evaluations=full`);
-  assert.equal(details.payload.data.experiment.evaluations.length, 5);
+  const resultResponse = await json(`/api/experiments/${created.id}`);
+  const result = resultResponse.payload.data.experiment;
+  assert.equal(result.result.leaderboard.length, 4);
+
+  const rejectedFullTransfer = await json(`/api/experiments/${created.id}?evaluations=full`);
+  assert.equal(rejectedFullTransfer.response.status, 400);
+  assert.equal(rejectedFullTransfer.payload.error.code, 'EXPERIMENT_EVALUATIONS_MUST_BE_PAGINATED');
+  const summaries = await json(`/api/experiments/${created.id}/evaluations?page=1&limit=2`);
+  assert.equal(summaries.payload.data.page.items.length, 2);
+  assert.equal(summaries.payload.data.page.total, 5);
+  assert.equal(summaries.payload.data.page.items.every(item => !Object.hasOwn(item, 'fills') && !Object.hasOwn(item, 'histories')), true);
+  assert.equal(JSON.stringify(summaries.payload).length < 20000, true);
   const evaluation = await json(`/api/experiments/${created.id}/evaluations/eval_00001`);
   assert.equal(evaluation.payload.data.evaluation.sequence, 1);
+  assert.ok(evaluation.payload.data.evaluation.histories);
   const reproducedEvaluation = await json(`/api/experiments/${created.id}/evaluations/eval_00001/reproduce`, { method: 'POST' });
   assert.equal(reproducedEvaluation.response.status, 201);
   assert.deepEqual(reproducedEvaluation.payload.data.run.metrics, evaluation.payload.data.evaluation.metrics);
@@ -94,20 +106,21 @@ test('capability and experiment APIs share durable services from preview through
 
   const report = await json(`/api/experiments/${created.id}/report`);
   assert.equal(report.payload.data.report.contract, 'ExperimentReport');
-  assert.equal(report.payload.data.report.spec.marketData.hash, completed.spec.marketData.hash);
+  assert.equal(report.payload.data.report.spec.marketData.hash, result.spec.marketData.hash);
   assert.match(report.payload.data.report.markdown, /Candidates: 4/);
 
-  const snapshot = await json(`/api/market-data-snapshots/${completed.spec.marketData.snapshotId}`);
-  assert.equal(snapshot.payload.data.snapshot.hash, completed.spec.marketData.hash);
+  const snapshot = await json(`/api/market-data-snapshots/${result.spec.marketData.snapshotId}`);
+  assert.equal(snapshot.payload.data.snapshot.hash, result.spec.marketData.hash);
   assert.equal(Object.hasOwn(snapshot.payload.data.snapshot, 'bars'), false);
-  const verification = await json(`/api/market-data-snapshots/${completed.spec.marketData.snapshotId}/verify`, { method: 'POST' });
+  const verification = await json(`/api/market-data-snapshots/${result.spec.marketData.snapshotId}/verify`, { method: 'POST' });
   assert.equal(verification.payload.data.verification.matches, true);
 
   const reproducedResponse = await json(`/api/experiments/${created.id}/reproduce`, { method: 'POST' });
   assert.equal(reproducedResponse.response.status, 202);
   const reproduced = await waitFor(reproducedResponse.payload.data.experiment.id);
   assert.equal(reproduced.reproductionOf, created.id);
-  assert.deepEqual(reproduced.result.leaderboard, completed.result.leaderboard);
+  const reproducedResult = (await json(`/api/experiments/${reproduced.id}`)).payload.data.experiment;
+  assert.deepEqual(reproducedResult.result.leaderboard, result.result.leaderboard);
   const comparison = await json('/api/experiments/compare', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ experimentIds: [created.id, reproduced.id] })

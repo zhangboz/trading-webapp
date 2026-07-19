@@ -93,6 +93,7 @@ function serializeRun(row, { includeReport = true, includeSource = true } = {}) 
     data: {
       source: row.data_source || null,
       provenance: parseJson(row.data_provenance_json, null),
+      datasetId: row.market_dataset_id || null,
       snapshot: row.market_data_snapshot_id ? {
         id: row.market_data_snapshot_id,
         hash: row.market_data_hash,
@@ -222,6 +223,15 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       storageEncoding: snapshot.storageEncoding,
       uncompressedBytes: snapshot.uncompressedBytes,
       compressedBytes: snapshot.compressedBytes,
+      dataset: snapshot.originDatasetId ? {
+        id: snapshot.originDatasetId,
+        providerId: snapshot.providerId || null,
+        providerKind: snapshot.providerKind || null,
+        adjustmentStatus: snapshot.adjustmentStatus || null,
+        datasetIdentity: snapshot.datasetIdentity || null,
+        retrievedAt: snapshot.retrievedAt || null
+      } : null,
+      qualityReport: snapshot.qualityReport || null,
       ...(includeBars ? { bars: snapshot.bars } : {})
     };
   }
@@ -230,7 +240,16 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
     const row = queryOne('SELECT * FROM market_data_snapshots WHERE id = ?', [id]);
     if (!row) throw new ServiceError(404, 'MARKET_DATA_SNAPSHOT_NOT_FOUND', `Market-data snapshot ${id} was not found`);
     try {
-      return publicDataSnapshot(decodeMarketDataSnapshot(row), options);
+      return publicDataSnapshot({
+        ...decodeMarketDataSnapshot(row),
+        originDatasetId: row.origin_dataset_id || null,
+        providerId: row.provider_id || null,
+        providerKind: row.provider_kind || null,
+        adjustmentStatus: row.adjustment_status || null,
+        datasetIdentity: row.dataset_identity || null,
+        retrievedAt: row.retrieved_at || null,
+        qualityReport: parseJson(row.quality_report_json, null)
+      }, options);
     } catch (error) {
       throw new ServiceError(500, error.code || 'MARKET_DATA_SNAPSHOT_INTEGRITY_FAILED', error.message);
     }
@@ -301,6 +320,30 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       throw new ServiceError(422, 'INSUFFICIENT_MARKET_DATA', `At least two ${settings.timeframe} bars are required for ${settings.symbol} in the requested range`);
     }
     return snapshot;
+  }
+
+  function resolveExplicitMarketDataSnapshot(rawInput) {
+    const snapshotId = rawInput?.marketDataSnapshotId || rawInput?.marketData?.snapshotId;
+    if (!snapshotId) {
+      throw new ServiceError(400, 'MARKET_DATA_SNAPSHOT_REQUIRED', 'A saved-strategy backtest or experiment must explicitly select an immutable marketDataSnapshotId');
+    }
+    const snapshot = getMarketDataSnapshot(String(snapshotId), { includeBars: true });
+    const inferred = {
+      symbol: snapshot.symbol,
+      timeframe: snapshot.timeframe,
+      startDate: snapshot.qualityReport?.range?.requestedStartDate || snapshot.firstTimestamp?.slice(0, 10),
+      endDate: snapshot.qualityReport?.range?.requestedEndDate || snapshot.lastTimestamp?.slice(0, 10)
+    };
+    const mismatches = [];
+    for (const [field, expected] of Object.entries(inferred)) {
+      const submitted = rawInput?.[field];
+      if (submitted != null && String(submitted).toUpperCase() !== String(expected).toUpperCase()) {
+        mismatches.push({ field, submitted, snapshotValue: expected });
+      }
+    }
+    if (mismatches.length) throw new ServiceError(400, 'MARKET_DATA_SNAPSHOT_SELECTION_MISMATCH', 'Submitted market-data fields do not match the selected immutable snapshot', mismatches);
+    if (snapshot.barCount < 2) throw new ServiceError(422, 'INSUFFICIENT_MARKET_DATA', 'The selected market-data snapshot must contain at least two bars');
+    return { snapshot, inferred };
   }
 
   function validateSource(source) {
@@ -480,7 +523,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         astHash: snapshot.astHash,
         parameters: normalizedParameters
       },
-      marketDataSnapshot: { id: dataSnapshot.id, hash: dataSnapshot.hash },
+      marketDataSnapshot: { id: dataSnapshot.id, hash: dataSnapshot.hash, datasetId: dataSnapshot.dataset?.id || null },
       ...settings,
       executionSettings
     };
@@ -492,9 +535,9 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         strategy_language_version, strategy_ast_json, strategy_content_hash,
         strategy_ast_hash, engine_id, engine_version, symbol, timeframe,
         start_date, end_date, starting_cash, parameters_json, input_json,
-        execution_settings_json, market_data_snapshot_id, market_data_hash,
+        execution_settings_json, market_data_snapshot_id, market_data_hash, market_dataset_id,
         created_at, updated_at
-      ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       id,
       RECORD_VERSION,
@@ -519,6 +562,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       JSON.stringify(executionSettings),
       dataSnapshot.id,
       dataSnapshot.hash,
+      dataSnapshot.dataset?.id || null,
       createdAt,
       createdAt
     ]));
@@ -570,6 +614,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
           contract: dataSnapshot.contract,
           snapshotId: dataSnapshot.id,
           hash: dataSnapshot.hash,
+          dataset: dataSnapshot.dataset,
           exactlyReproducible: true,
           canonicalizationVersion: dataSnapshot.canonicalizationVersion,
           storageEncoding: dataSnapshot.storageEncoding,
@@ -620,7 +665,11 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       throw new ServiceError(400, 'INVALID_STRATEGY_REFERENCE', 'strategyId and a positive integer strategyVersion are required');
     }
     const strategy = getStrategyVersion(strategyId, version);
-    const settings = validateRunSettings(rawInput);
+    const selectedMarketData = resolveExplicitMarketDataSnapshot(rawInput);
+    const settings = validateRunSettings({
+      ...rawInput,
+      ...selectedMarketData.inferred
+    });
     return executeSnapshot({
       snapshot: {
         id: strategy.id,
@@ -635,23 +684,31 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       },
       settings,
       parameters: rawInput.parameters ?? rawInput.strategy?.parameters ?? {},
-      executionProfile: rawInput.executionProfile ?? 'baseline'
+      executionProfile: rawInput.executionProfile ?? 'baseline',
+      marketDataSnapshot: selectedMarketData.snapshot
     });
   }
 
   function runBacktest(rawInput) {
     const legacy = validateBacktestInput(rawInput);
-    return runSavedStrategy({
-      strategyId: legacy.strategy.id,
-      strategyVersion: legacy.strategy.version,
+    const strategy = getStrategyVersion(legacy.strategy.id, legacy.strategy.version);
+    const marketData = persistMarketDataSnapshot(loadMarketBars(legacy), legacy);
+    return executeSnapshot({
+      snapshot: {
+        id: strategy.id,
+        version: strategy.version,
+        name: strategy.name,
+        description: strategy.description,
+        source: strategy.source,
+        language: strategy.language,
+        languageVersion: strategy.languageVersion,
+        contentHash: strategy.contentHash,
+        astHash: strategy.astHash
+      },
+      settings: { ...legacy, riskFreeRate: Number(rawInput.riskFreeRate ?? 0) },
       parameters: legacy.strategy.parameters,
-      symbol: legacy.symbol,
-      startDate: legacy.startDate,
-      endDate: legacy.endDate,
-      timeframe: legacy.timeframe,
-      startingCash: legacy.startingCash,
-      riskFreeRate: rawInput.riskFreeRate,
-      executionProfile: rawInput.executionProfile
+      executionProfile: rawInput.executionProfile ?? 'baseline',
+      marketDataSnapshot: marketData
     });
   }
 
@@ -727,7 +784,9 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
     getStrategyVersion,
     listRuns,
     listStrategies,
+    persistMarketDataSnapshot,
     reproduceRun,
+    resolveExplicitMarketDataSnapshot,
     resolveMarketDataSnapshot,
     runBacktest,
     runFromExactBars,

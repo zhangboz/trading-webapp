@@ -186,6 +186,92 @@ function applyBacktestSchema(db) {
       FOREIGN KEY (experiment_id) REFERENCES experiments(id)
     );
 
+    CREATE TABLE IF NOT EXISTS market_data_ingestion_previews (
+      id TEXT PRIMARY KEY,
+      contract_version INTEGER NOT NULL,
+      provider_id TEXT NOT NULL,
+      request_json TEXT NOT NULL,
+      ingestion_json TEXT NOT NULL,
+      quality_report_json TEXT NOT NULL,
+      bars_encoding TEXT NOT NULL,
+      compressed_bars_base64 TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS market_datasets (
+      id TEXT PRIMARY KEY,
+      record_version INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('ready', 'quarantined')),
+      provider_id TEXT NOT NULL,
+      provider_version INTEGER NOT NULL,
+      provider_kind TEXT NOT NULL,
+      provider_label TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      timezone TEXT NOT NULL,
+      session TEXT NOT NULL,
+      adjustment_status TEXT NOT NULL,
+      requested_start_date TEXT NOT NULL,
+      requested_end_date TEXT NOT NULL,
+      available_start_timestamp TEXT,
+      available_end_timestamp TEXT,
+      bar_count INTEGER NOT NULL,
+      expected_bar_count INTEGER NOT NULL,
+      missing_bar_count INTEGER NOT NULL,
+      retrieved_at TEXT NOT NULL,
+      dataset_identity TEXT NOT NULL,
+      raw_payload_hash TEXT NOT NULL,
+      provider_metadata_json TEXT NOT NULL,
+      quality_report_json TEXT NOT NULL,
+      current_revision_id TEXT,
+      current_snapshot_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(provider_id, dataset_identity)
+    );
+
+    CREATE TABLE IF NOT EXISTS market_dataset_revisions (
+      id TEXT PRIMARY KEY,
+      dataset_id TEXT NOT NULL,
+      revision_number INTEGER NOT NULL,
+      provider_id TEXT NOT NULL,
+      provider_version INTEGER NOT NULL,
+      dataset_identity TEXT NOT NULL,
+      raw_payload_hash TEXT NOT NULL,
+      requested_start_date TEXT NOT NULL,
+      requested_end_date TEXT NOT NULL,
+      available_start_timestamp TEXT,
+      available_end_timestamp TEXT,
+      bar_count INTEGER NOT NULL,
+      retrieved_at TEXT NOT NULL,
+      provider_metadata_json TEXT NOT NULL,
+      quality_report_json TEXT NOT NULL,
+      snapshot_id TEXT NOT NULL,
+      snapshot_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(dataset_id, revision_number),
+      UNIQUE(dataset_id, dataset_identity),
+      FOREIGN KEY (dataset_id) REFERENCES market_datasets(id),
+      FOREIGN KEY (snapshot_id) REFERENCES market_data_snapshots(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS market_dataset_bars (
+      revision_id TEXT NOT NULL,
+      timestamp TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      open REAL NOT NULL,
+      high REAL NOT NULL,
+      low REAL NOT NULL,
+      close REAL NOT NULL,
+      volume REAL NOT NULL,
+      source TEXT NOT NULL,
+      provenance_json TEXT NOT NULL,
+      PRIMARY KEY (revision_id, timestamp),
+      FOREIGN KEY (revision_id) REFERENCES market_dataset_revisions(id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_price_cache_normalized
       ON price_cache(symbol, timeframe, timestamp);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_price_cache_bar_identity
@@ -204,6 +290,14 @@ function applyBacktestSchema(db) {
       ON experiments(state, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_experiment_evaluations_parent
       ON experiment_evaluations(experiment_id, sequence);
+    CREATE INDEX IF NOT EXISTS idx_market_datasets_recent
+      ON market_datasets(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_market_datasets_identity
+      ON market_datasets(symbol, timeframe, provider_kind);
+    CREATE INDEX IF NOT EXISTS idx_market_dataset_revisions_parent
+      ON market_dataset_revisions(dataset_id, revision_number DESC);
+    CREATE INDEX IF NOT EXISTS idx_market_dataset_bars_revision
+      ON market_dataset_bars(revision_id, timestamp);
   `);
 
   const runSnapshotColumns = [
@@ -220,6 +314,20 @@ function applyBacktestSchema(db) {
   ];
   for (const [name, definition] of runSnapshotColumns) {
     ensureColumn(db, 'backtest_runs', name, definition);
+  }
+  ensureColumn(db, 'backtest_runs', 'market_dataset_id', 'TEXT');
+
+  const snapshotMetadataColumns = [
+    ['origin_dataset_id', 'TEXT'],
+    ['provider_id', 'TEXT'],
+    ['provider_kind', 'TEXT'],
+    ['adjustment_status', 'TEXT'],
+    ['dataset_identity', 'TEXT'],
+    ['retrieved_at', 'TEXT'],
+    ['quality_report_json', 'TEXT']
+  ];
+  for (const [name, definition] of snapshotMetadataColumns) {
+    ensureColumn(db, 'market_data_snapshots', name, definition);
   }
 
   const insert = db.prepare(`

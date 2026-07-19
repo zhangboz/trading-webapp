@@ -79,10 +79,25 @@ function rangeMetadata(bars, parentHash) {
   };
 }
 
+function warningScopeForEvaluation(role, fold, candidateIndex) {
+  if (role === 'sweep-candidate') return { kind: 'individual-candidate', candidateIndex };
+  if (role === 'selected-stress') return { kind: 'selected-cost-stress', candidateIndex };
+  if (role === 'training-candidate') return { kind: 'fold-training-candidate', fold, candidateIndex };
+  if (role === 'validation-selected') return { kind: 'fold-validation', fold, candidateIndex };
+  if (role === 'validation-stress') return { kind: 'fold-cost-stress', fold, candidateIndex };
+  if (role === 'locked-test') return { kind: 'locked-test', candidateIndex };
+  if (role === 'locked-test-stress') return { kind: 'locked-test-cost-stress', candidateIndex };
+  return { kind: 'individual-evaluation', role, fold, candidateIndex };
+}
+
+function scopeWarnings(warnings, scope) {
+  return (warnings || []).map(warning => ({ ...warning, scope: { ...scope } }));
+}
+
 function warningsByCode(warnings) {
   const seen = new Set();
   return warnings.filter(item => {
-    const key = `${item.code}:${JSON.stringify(item.evidence || {})}`;
+    const key = `${item.code}:${JSON.stringify(item.scope || {})}:${JSON.stringify(item.evidence || {})}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -103,7 +118,7 @@ function neighborResults(selected, board, dimensions) {
   }));
 }
 
-function aggregateFoldEvaluations(evaluations, spec) {
+function aggregateFoldEvaluations(evaluations, spec, scopeKind = 'aggregate-out-of-sample') {
   const equityHistory = [{ timestamp: 'aggregate-start', equity: spec.startingCash, drawdown: 0 }];
   let equity = spec.startingCash;
   let peakEquity = spec.startingCash;
@@ -145,7 +160,7 @@ function aggregateFoldEvaluations(evaluations, spec) {
   return {
     method: 'compound chronological non-overlapping fold return histories; recompute metrics on the stitched return path',
     metrics: result.metrics,
-    warnings: result.warnings,
+    warnings: scopeWarnings(result.warnings, { kind: scopeKind }),
     histories: { equity: equityHistory, returns: result.returns }
   };
 }
@@ -215,7 +230,7 @@ function runExperiment({ spec, compiled, bars, onProgress = () => {}, onEvaluati
       objectiveMetric: spec.objective.metric,
       objectiveValue: Number.isFinite(result.metrics[spec.objective.metric]) ? result.metrics[spec.objective.metric] : null,
       metrics: result.metrics,
-      warnings: result.warnings,
+      warnings: scopeWarnings(result.warnings, warningScopeForEvaluation(role, fold, candidateIndex)),
       benchmark: result.benchmark,
       fills: result.fills,
       roundTrips: result.roundTrips,
@@ -248,15 +263,17 @@ function runExperiment({ spec, compiled, bars, onProgress = () => {}, onEvaluati
         candidateIndex: selected.candidateIndex
       });
     }
+    const selectedEvaluation = candidates.find(item => item.id === selected.evaluationId);
     const warnings = [
-      { code: 'NO_OUT_OF_SAMPLE_VALIDATION', message: 'All candidates were compared on the same in-sample period; this is not out-of-sample evidence.', evidence: { candidateCount: candidates.length } },
-      { code: 'NO_LOCKED_TEST_PERIOD', message: 'No untouched final test period was reserved.', evidence: { lockedTestBars: 0 } },
-      ...candidates.flatMap(item => item.warnings)
+      { code: 'NO_OUT_OF_SAMPLE_VALIDATION', message: 'All candidates were compared on the same in-sample period; this is not out-of-sample evidence.', scope: { kind: 'experiment-protocol' }, evidence: { candidateCount: candidates.length } },
+      { code: 'NO_LOCKED_TEST_PERIOD', message: 'No untouched final test period was reserved.', scope: { kind: 'experiment-protocol' }, evidence: { lockedTestBars: 0 } },
+      ...scopeWarnings(selectedEvaluation?.warnings, { kind: 'selected-result', candidateIndex: selected.candidateIndex, evaluationId: selected.evaluationId })
     ];
-    if (!selected.eligible) warnings.push({ code: 'NO_ELIGIBLE_CANDIDATE', message: 'No candidate had an available objective while satisfying every constraint; deterministic fallback ordering was used.', evidence: { constraints: spec.constraints } });
+    if (!selected.eligible) warnings.push({ code: 'NO_ELIGIBLE_CANDIDATE', message: 'No candidate had an available objective while satisfying every constraint; deterministic fallback ordering was used.', scope: { kind: 'selected-result', candidateIndex: selected.candidateIndex, evaluationId: selected.evaluationId }, evidence: { constraints: spec.constraints } });
     if (stress && selected.metrics.totalReturn > 0 && stress.metrics.totalReturn <= 0) warnings.push({
       code: 'PERFORMANCE_DISAPPEARS_UNDER_CONSERVATIVE_COSTS',
       message: 'The selected candidate historical return is positive under selection costs and non-positive under conservative costs.',
+      scope: { kind: 'selected-cost-stress', candidateIndex: selected.candidateIndex },
       evidence: { baselineReturn: selected.metrics.totalReturn, conservativeReturn: stress.metrics.totalReturn }
     });
     return {
@@ -268,7 +285,7 @@ function runExperiment({ spec, compiled, bars, onProgress = () => {}, onEvaluati
       objective: spec.objective,
       workload: spec.workload,
       leaderboard: board,
-      selected,
+      selected: { ...selected, histories: selectedEvaluation?.histories || null },
       neighboringParameterPerformance: neighborResults(selected, board, spec.searchSpace.dimensions),
       folds: [],
       outOfSample: null,
@@ -341,8 +358,8 @@ function runExperiment({ spec, compiled, bars, onProgress = () => {}, onEvaluati
     });
   }
   const stability = selectedParameterStability(folds);
-  const outOfSample = aggregateFoldEvaluations(validationEvaluations, spec);
-  const conservativeOutOfSample = stressEvaluations.length ? aggregateFoldEvaluations(stressEvaluations, spec) : null;
+  const outOfSample = aggregateFoldEvaluations(validationEvaluations, spec, 'aggregate-out-of-sample');
+  const conservativeOutOfSample = stressEvaluations.length ? aggregateFoldEvaluations(stressEvaluations, spec, 'aggregate-cost-stress') : null;
   let lockedTest = null;
   if (spec.validation.lockedTestBars > 0) {
     const testBars = bars.slice(bars.length - spec.validation.lockedTestBars);
@@ -383,27 +400,33 @@ function runExperiment({ spec, compiled, bars, onProgress = () => {}, onEvaluati
     };
   }).sort((left, right) => (right.meanTrainingObjective ?? -Infinity) - (left.meanTrainingObjective ?? -Infinity)
     || parametersKey(left.parameters).localeCompare(parametersKey(right.parameters))).map((item, index) => ({ ...item, rank: index + 1 }));
-  const warnings = [...outOfSample.warnings, ...folds.flatMap(fold => fold.validation.warnings)];
+  const warnings = [
+    ...outOfSample.warnings,
+    ...folds.flatMap(fold => fold.validation.warnings),
+    ...(lockedTest?.warnings || [])
+  ];
   for (const fold of folds.filter(item => item.selectionFallback)) warnings.push({
     code: 'NO_ELIGIBLE_CANDIDATE',
     message: 'A fold had no candidate with an available objective that satisfied every constraint; deterministic fallback ordering was used.',
+    scope: { kind: 'fold-selection', fold: fold.fold },
     evidence: { fold: fold.fold, constraints: spec.constraints }
   });
-  if (!lockedTest) warnings.push({ code: 'NO_LOCKED_TEST_PERIOD', message: 'Walk-forward validation has no untouched final test period.', evidence: { lockedTestBars: 0 } });
-  if (folds.length < 3) warnings.push({ code: 'TOO_FEW_WALK_FORWARD_FOLDS', message: 'Fewer than three out-of-sample folds make fold stability difficult to assess.', evidence: { foldCount: folds.length } });
-  if (stability.dominantShare < 0.6) warnings.push({ code: 'UNSTABLE_SELECTED_PARAMETERS', message: 'Selected parameters change substantially across folds.', evidence: { uniqueSelections: stability.uniqueSelections, dominantShare: stability.dominantShare } });
+  if (!lockedTest) warnings.push({ code: 'NO_LOCKED_TEST_PERIOD', message: 'Walk-forward validation has no untouched final test period.', scope: { kind: 'experiment-protocol' }, evidence: { lockedTestBars: 0 } });
+  if (folds.length < 3) warnings.push({ code: 'TOO_FEW_WALK_FORWARD_FOLDS', message: 'Fewer than three out-of-sample folds make fold stability difficult to assess.', scope: { kind: 'aggregate-out-of-sample' }, evidence: { foldCount: folds.length } });
+  if (stability.dominantShare < 0.6) warnings.push({ code: 'UNSTABLE_SELECTED_PARAMETERS', message: 'Selected parameters change substantially across folds.', scope: { kind: 'aggregate-out-of-sample' }, evidence: { uniqueSelections: stability.uniqueSelections, dominantShare: stability.dominantShare } });
   const degradationValues = folds.map(fold => fold.degradation.relative).filter(Number.isFinite);
   const meanDegradation = degradationValues.length ? degradationValues.reduce((sum, value) => sum + value, 0) / degradationValues.length : null;
-  if (meanDegradation != null && meanDegradation < -0.5) warnings.push({ code: 'LARGE_TRAIN_VALIDATION_DEGRADATION', message: 'The objective degrades by more than 50% on average from training to the next validation window.', evidence: { meanRelativeDegradation: meanDegradation } });
+  if (meanDegradation != null && meanDegradation < -0.5) warnings.push({ code: 'LARGE_TRAIN_VALIDATION_DEGRADATION', message: 'The objective degrades by more than 50% on average from training to the next validation window.', scope: { kind: 'aggregate-out-of-sample' }, evidence: { meanRelativeDegradation: meanDegradation } });
   if (conservativeOutOfSample && outOfSample.metrics.totalReturn > 0 && conservativeOutOfSample.metrics.totalReturn <= 0) warnings.push({
     code: 'PERFORMANCE_DISAPPEARS_UNDER_CONSERVATIVE_COSTS',
     message: 'Aggregated out-of-sample return is positive under selection costs and non-positive under conservative costs.',
+    scope: { kind: 'aggregate-cost-stress' },
     evidence: { baselineReturn: outOfSample.metrics.totalReturn, conservativeReturn: conservativeOutOfSample.metrics.totalReturn }
   });
   const absoluteFoldReturns = folds.map(fold => Math.abs(fold.validation.metrics.totalReturn));
   const absoluteTotal = absoluteFoldReturns.reduce((sum, value) => sum + value, 0);
   const largestShare = absoluteTotal > 0 ? Math.max(...absoluteFoldReturns) / absoluteTotal : 0;
-  if (largestShare > 0.7) warnings.push({ code: 'RESULT_DEPENDS_ON_ONE_FOLD', message: 'More than 70% of absolute fold return magnitude comes from one validation fold.', evidence: { largestFoldShare: largestShare } });
+  if (largestShare > 0.7) warnings.push({ code: 'RESULT_DEPENDS_ON_ONE_FOLD', message: 'More than 70% of absolute fold return magnitude comes from one validation fold.', scope: { kind: 'aggregate-out-of-sample' }, evidence: { largestFoldShare: largestShare } });
   return {
     contract: 'ExperimentResult',
     version: 1,
@@ -433,5 +456,6 @@ module.exports = {
   leaderboard,
   parametersKey,
   runExperiment,
+  scopeWarnings,
   selectedParameterStability
 };

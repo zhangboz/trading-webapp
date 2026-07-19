@@ -16,9 +16,14 @@ const {
   generateDemoCandles
 } = require('./demoMarket');
 const { applyBacktestSchema } = require('./backtestSchema');
-const { createBacktestService } = require('./backtestService');
+const { createBacktestService, ServiceError } = require('./backtestService');
 const { createExperimentService } = require('./experimentService');
 const { capabilityManifest } = require('./strategyRegistry');
+const { MarketDataProviderRegistry } = require('./marketDataProvider');
+const { createCsvMarketDataProvider } = require('./csvMarketDataProvider');
+const { createDemoMarketDataProvider } = require('./demoMarketDataProvider');
+const { createTiingoMarketDataProvider } = require('./tiingoMarketDataProvider');
+const { createMarketDatasetService } = require('./marketDatasetService');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
@@ -66,6 +71,8 @@ let rateLimitResetTime = null;
 let isSchedulerRunning = false;
 let backtestService = null;
 let experimentService = null;
+let marketDataProviderRegistry = null;
+let marketDatasetService = null;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -120,7 +127,9 @@ app.use(cors({
   methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Token']
 }));
-app.use(express.json({ limit: '32kb' }));
+// CSV ingestion is explicitly bounded to 5 MiB by its adapter; the small
+// envelope above that limit leaves room for the versioned JSON request.
+app.use(express.json({ limit: '6mb' }));
 
 function saveDB() {
   const data = db.export();
@@ -558,6 +567,23 @@ async function initDB({ silent = false } = {}) {
     write: withTransaction,
     loadMarketBars: normalizedMarketBars
   });
+  marketDataProviderRegistry = new MarketDataProviderRegistry([
+    createDemoMarketDataProvider(),
+    createCsvMarketDataProvider(),
+    createTiingoMarketDataProvider({ fetchImpl: fetch, apiKey: () => TIINGO_API_KEY })
+  ]);
+  marketDatasetService = createMarketDatasetService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    providerRegistry: marketDataProviderRegistry,
+    backtestService
+  });
+  const demoRange = queryOne("SELECT MIN(substr(timestamp, 1, 10)) AS start_date, MAX(substr(timestamp, 1, 10)) AS end_date FROM price_cache WHERE source = 'DEMO' AND symbol = 'AAPL'");
+  if (demoRange?.start_date && demoRange?.end_date) {
+    await marketDatasetService.ensureDefaultDemoDataset({ startDate: demoRange.start_date, endDate: demoRange.end_date });
+  }
   experimentService = createExperimentService({
     queryAll,
     queryOne,
@@ -578,10 +604,17 @@ function getExperimentService() {
   return experimentService;
 }
 
+function getMarketDatasetService() {
+  if (!marketDatasetService) throw new Error('Database has not been initialized');
+  return marketDatasetService;
+}
+
 function closeDatabase() {
   if (!db) return;
   experimentService?.stop().catch(() => {});
   experimentService = null;
+  marketDatasetService = null;
+  marketDataProviderRegistry = null;
   saveDB();
   db.close();
   db = null;
@@ -1333,6 +1366,103 @@ app.get('/api/strategy-language/capabilities', (req, res) => {
   });
 });
 
+app.get('/api/market-data/providers', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'MarketDataProviderCapabilityResponse',
+      version: 1,
+      data: { capabilities: getMarketDatasetService().capabilities() }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/preview', async (req, res, next) => {
+  try {
+    const providerId = String(req.body?.providerId || '');
+    const preview = await getMarketDatasetService().previewDataset(providerId, req.body);
+    res.json({ contract: 'MarketDatasetPreviewResponse', version: 1, data: { preview } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/import', (req, res, next) => {
+  try {
+    const dataset = getMarketDatasetService().persistPreview(String(req.body?.previewId || ''), { name: req.body?.name || null });
+    res.status(201).json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets', (req, res, next) => {
+  try {
+    const datasets = getMarketDatasetService().listDatasets({
+      limit: req.query.limit,
+      providerKind: req.query.providerKind || null,
+      symbol: req.query.symbol || null,
+      timeframe: req.query.timeframe || null
+    });
+    res.json({ contract: 'MarketDatasetListResponse', version: 1, data: { datasets } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/refresh/preview', async (req, res, next) => {
+  try {
+    const current = getMarketDatasetService().getDataset(String(req.params.id));
+    const preview = await getMarketDatasetService().previewDataset(current.provider.id, {
+      ...req.body,
+      symbol: current.symbol,
+      timeframe: current.timeframe,
+      timezone: current.timezone,
+      session: current.session,
+      adjustmentStatus: req.body?.adjustmentStatus || current.adjustmentStatus
+    });
+    res.json({ contract: 'MarketDatasetPreviewResponse', version: 1, data: { preview, refreshOf: current.id } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/refresh', (req, res, next) => {
+  try {
+    const dataset = getMarketDatasetService().persistPreview(String(req.body?.previewId || ''), {
+      datasetId: String(req.params.id),
+      name: req.body?.name || null
+    });
+    res.status(201).json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets/:id/quality', (req, res, next) => {
+  try {
+    const quality = getMarketDatasetService().getQualityReport(String(req.params.id), { revisionId: req.query.revisionId || null });
+    res.json({ contract: 'MarketDatasetQualityReportResponse', version: 1, data: { quality } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets/:id/snapshots', (req, res, next) => {
+  try {
+    const snapshots = getMarketDatasetService().listSnapshots(String(req.params.id));
+    res.json({ contract: 'MarketDatasetSnapshotListResponse', version: 1, data: { snapshots } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/snapshots', (req, res, next) => {
+  try {
+    const result = getMarketDatasetService().createSnapshot(String(req.params.id));
+    res.status(201).json({ contract: 'MarketDatasetSnapshotResponse', version: 1, data: result });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/snapshots/:snapshotId/verify', (req, res, next) => {
+  try {
+    const verification = getMarketDatasetService().verifySnapshot(String(req.params.id), String(req.params.snapshotId));
+    res.json({ contract: 'MarketDatasetSnapshotVerificationResponse', version: 1, data: { verification } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets/:id', (req, res, next) => {
+  try {
+    const dataset = getMarketDatasetService().getDataset(String(req.params.id), { includeRevisions: req.query.revisions === 'full' });
+    res.json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/experiments/preview', (req, res, next) => {
   try {
     res.json({
@@ -1404,6 +1534,33 @@ app.get('/api/experiments/:id/report', (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+app.get('/api/experiments/:id/status', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentStatusResponse',
+      version: 1,
+      data: { experiment: getExperimentService().getExperimentStatus(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/evaluations', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentEvaluationPageResponse',
+      version: 1,
+      data: {
+        page: getExperimentService().listEvaluationSummaries(String(req.params.id), {
+          page: req.query.page,
+          limit: req.query.limit,
+          role: req.query.role,
+          fold: req.query.fold
+        })
+      }
+    });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/experiments/:id/evaluations/:evaluationId/reproduce', (req, res, next) => {
   try {
     res.status(201).json({
@@ -1426,11 +1583,17 @@ app.get('/api/experiments/:id/evaluations/:evaluationId', (req, res, next) => {
 
 app.get('/api/experiments/:id', (req, res, next) => {
   try {
-    const includeEvaluations = req.query.evaluations === 'full';
+    if (req.query.evaluations != null) {
+      throw new ServiceError(
+        400,
+        'EXPERIMENT_EVALUATIONS_MUST_BE_PAGINATED',
+        'Child evaluations are available through the paginated /evaluations endpoint'
+      );
+    }
     res.json({
       contract: 'ExperimentResponse',
       version: 1,
-      data: { experiment: getExperimentService().getExperiment(String(req.params.id), { includeResult: true, includeEvaluations }) }
+      data: { experiment: getExperimentService().getExperiment(String(req.params.id), { includeResult: true }) }
     });
   } catch (error) { next(error); }
 });
@@ -1553,24 +1716,20 @@ async function fetchLatestDataFromTiingo(symbol) {
   try {
     const endDate = isoDate(new Date());
     const startDate = addDays(endDate, -7);
-    const response = await fetch(
-      `https://api.tiingo.com/tiingo/daily/${encodeURIComponent(symbol)}/prices?startDate=${startDate}&endDate=${endDate}`,
-      { headers: { Authorization: `Token ${TIINGO_API_KEY}` } }
-    );
-    if (response.status === 429) {
-      isRateLimited = true;
-      rateLimitResetTime = Date.now() + SCHEDULE_INTERVAL_MS;
-      return { inserted: 0, rateLimited: true };
-    }
-    if (!response.ok) return { inserted: 0, rateLimited: false, status: response.status };
-    const data = await response.json();
-    if (!Array.isArray(data) || data.length === 0) return { inserted: 0, rateLimited: false };
+    const ingestion = await marketDataProviderRegistry.ingest('tiingo-eod', {
+      symbol,
+      timeframe: '1d',
+      startDate,
+      endDate,
+      timezone: 'America/New_York',
+      session: 'us-equities-core',
+      adjustmentStatus: 'raw'
+    });
+    if (!ingestion.bars.length) return { inserted: 0, rateLimited: false };
 
     const inserted = withTransaction(() => {
       let count = 0;
-      for (const item of data) {
-        const values = [item.open, item.high, item.low, item.close, item.volume].map(Number);
-        if (!item.date || values.slice(0, 4).some(value => !Number.isFinite(value) || value <= 0)) continue;
+      for (const bar of ingestion.bars) {
         runSQL(`
           INSERT OR REPLACE INTO price_cache (
             symbol, date, timestamp, timeframe,
@@ -1578,10 +1737,14 @@ async function fetchLatestDataFromTiingo(symbol) {
           ) VALUES (?, ?, ?, '1d', ?, ?, ?, ?, ?, 'tiingo-scheduled', ?)
         `, [
           symbol,
-          item.date,
-          item.date,
-          ...values,
-          JSON.stringify({ provider: 'tiingo', retrieval: 'scheduled' })
+          bar.timestamp.slice(0, 10),
+          bar.timestamp,
+          bar.open,
+          bar.high,
+          bar.low,
+          bar.close,
+          bar.volume,
+          JSON.stringify({ ...bar.provenance, retrieval: 'scheduled-cache-refresh' })
         ]);
         count += 1;
       }
@@ -1594,6 +1757,11 @@ async function fetchLatestDataFromTiingo(symbol) {
     }
     return { inserted, rateLimited: false };
   } catch (error) {
+    if (error.status === 429 || error.apiCode === 'MARKET_DATA_PROVIDER_RATE_LIMITED') {
+      isRateLimited = true;
+      rateLimitResetTime = Date.now() + SCHEDULE_INTERVAL_MS;
+      return { inserted: 0, rateLimited: true };
+    }
     console.error(`[Scheduler] ${symbol}:`, error.message);
     return { inserted: 0, rateLimited: false, error: error.message };
   }
@@ -1733,6 +1901,7 @@ module.exports = {
   closeDatabase,
   getBacktestService,
   getExperimentService,
+  getMarketDatasetService,
   initDB,
   startServer
 };

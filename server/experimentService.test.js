@@ -28,7 +28,9 @@ async function harness({ count = 70, autoStart = true } = {}) {
     UNIQUE(symbol, date, source)
   )`);
   applyBacktestSchema(database);
+  const queries = [];
   const queryAll = (sql, params = []) => {
+    queries.push(String(sql).replace(/\s+/g, ' ').trim());
     const statement = database.prepare(sql);
     try {
       statement.bind(params);
@@ -58,7 +60,7 @@ async function harness({ count = 70, autoStart = true } = {}) {
   const experimentService = createExperimentService({
     queryAll, queryOne, runSQL, write, backtestService, autoStart
   });
-  return { database, queryAll, queryOne, runSQL, write, bars, backtestService, experimentService };
+  return { database, queryAll, queryOne, runSQL, write, bars, backtestService, experimentService, queries };
 }
 
 function sweepInput(overrides = {}) {
@@ -87,9 +89,11 @@ test('durable worker completes an experiment with progress, child evaluations, r
     assert.equal(completed.progress.percentage, 100);
     assert.equal(completed.progress.completedEvaluations, 5);
     assert.equal(completed.result.leaderboard.length, 4);
-    const detailed = h.experimentService.getExperiment(created.id, { includeResult: true, includeEvaluations: true });
-    assert.equal(detailed.evaluations.length, 5);
-    assert.equal(detailed.evaluations.every(item => item.data.parentSnapshotHash === detailed.spec.marketData.hash), true);
+    const page = h.experimentService.listEvaluationSummaries(created.id, { page: 1, limit: 3 });
+    assert.equal(page.items.length, 3);
+    assert.equal(page.total, 5);
+    assert.equal(page.hasNext, true);
+    assert.equal(page.items.every(item => item.data.parentSnapshotHash === completed.spec.marketData.hash), true);
     const evaluation = h.experimentService.getEvaluation(created.id, 'eval_00001');
     assert.equal(evaluation.sequence, 1);
     const report = h.experimentService.getExperimentReport(created.id);
@@ -178,17 +182,60 @@ test('worker failures are structured and interrupted work is safely requeued on 
         runSQL: recoveryHarness.runSQL, write: recoveryHarness.write,
         backtestService: recoveryHarness.backtestService, autoStart: false
       });
-      const recovered = recoveredService.getExperiment(interrupted.id, { includeResult: false, includeEvaluations: true });
+      const recovered = recoveredService.getExperiment(interrupted.id, { includeResult: false });
       assert.equal(recovered.state, 'queued');
       assert.equal(recovered.progress.completedEvaluations, 0);
       assert.equal(recovered.progress.percentage, 0);
       assert.equal(recovered.recoveryCount, 1);
-      assert.equal(recovered.evaluations.length, 0);
+      assert.equal(recoveredService.listEvaluationSummaries(interrupted.id).total, 0);
       await recoveredService.stop();
     } finally {
       recoveryHarness.database.close();
     }
   } finally {
+    h.database.close();
+  }
+});
+
+test('status polling and evaluation pages stay bounded for one thousand large child evaluations', async () => {
+  const h = await harness({ autoStart: false });
+  try {
+    const created = h.experimentService.createExperiment(sweepInput());
+    const insert = h.database.prepare(`INSERT INTO experiment_evaluations (
+      id, experiment_id, sequence, role, fold, candidate_index,
+      parameters_json, execution_profile_json, data_json, metrics_json,
+      warnings_json, result_json, created_at
+    ) VALUES (?, ?, ?, 'training-candidate', ?, ?, ?, '{}', '{}', ?, '[]', ?, ?)`);
+    try {
+      for (let index = 1; index <= 1000; index += 1) {
+        insert.run([
+          `${created.id}_eval_${String(index).padStart(5, '0')}`,
+          created.id,
+          index,
+          Math.ceil(index / 50),
+          index % 50,
+          JSON.stringify({ fastPeriod: index % 20 + 2, slowPeriod: index % 20 + 30 }),
+          JSON.stringify({ totalReturn: index / 10000, maximumDrawdown: 0.1 }),
+          JSON.stringify({ id: `eval_${String(index).padStart(5, '0')}`, fills: Array(50).fill({ price: 100 }), histories: { equity: Array(100).fill({ equity: 10000 }) } }),
+          new Date().toISOString()
+        ]);
+      }
+    } finally { insert.free(); }
+    h.runSQL('UPDATE experiments SET total_evaluations = 1000, completed_evaluations = 1000, progress_percentage = 100 WHERE id = ?', [created.id]);
+    const queryStart = h.queries.length;
+    const status = h.experimentService.getExperimentStatus(created.id);
+    const page = h.experimentService.listEvaluationSummaries(created.id, { page: 40, limit: 25 });
+    const boundedQueries = h.queries.slice(queryStart);
+    assert.equal(status.progress.totalEvaluations, 1000);
+    assert.equal(Object.hasOwn(status, 'result'), false);
+    assert.equal(JSON.stringify(status).length < 2000, true);
+    assert.equal(page.items.length, 25);
+    assert.equal(page.total, 1000);
+    assert.equal(page.items.every(item => !Object.hasOwn(item, 'fills') && !Object.hasOwn(item, 'histories')), true);
+    assert.equal(JSON.stringify(page).length < 25000, true);
+    assert.equal(boundedQueries.some(sql => /SELECT \*/i.test(sql) || /result_json/i.test(sql)), false);
+  } finally {
+    await h.experimentService.stop();
     h.database.close();
   }
 });
