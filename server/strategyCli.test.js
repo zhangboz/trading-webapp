@@ -25,6 +25,7 @@ test('strategy CLI validates, saves, reloads, runs, reports, lists, and reproduc
   const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'strategy-cli-'));
   const databasePath = path.join(temporaryDirectory, 'cli.db');
   const sourcePath = path.join(temporaryDirectory, 'cli-strategy.strategy');
+  const datasetScript = path.join(__dirname, 'dataset-cli.js');
   const source = EXAMPLES[0].source
     .replace('strategy sma-crossover version 1', 'strategy cli-sma version 1')
     .replace('name "Simple moving-average crossover"', 'name "CLI SMA"');
@@ -51,9 +52,11 @@ test('strategy CLI validates, saves, reloads, runs, reports, lists, and reproduc
     assert.equal(shown.strategy.source, source);
     const list = JSON.parse(invoke(['list']));
     assert.ok(list.strategies.some(strategy => strategy.id === 'cli-sma'));
+    const datasetList = childProcessResult(datasetScript, ['list'], databasePath);
+    const snapshotId = datasetList.data.datasets.find(dataset => dataset.provider.kind === 'demo').currentSnapshot.id;
     const run = JSON.parse(invoke([
-      'run', '--strategy', 'cli-sma', '--version', '1', '--symbol', 'AAPL',
-      '--from', '2025-01-01', '--to', '2025-12-31', '--starting-cash', '10000',
+      'run', '--strategy', 'cli-sma', '--version', '1', '--snapshot-id', snapshotId,
+      '--starting-cash', '10000',
       '--parameters', '{"fastPeriod":10,"slowPeriod":30}'
     ]));
     assert.equal(run.state, 'completed');
@@ -68,3 +71,14 @@ test('strategy CLI validates, saves, reloads, runs, reports, lists, and reproduc
     fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
 });
+
+function childProcessResult(script, args, databasePath) {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, TRADING_DB_PATH: databasePath },
+    encoding: 'utf8',
+    maxBuffer: 10 * 1024 * 1024
+  });
+  assert.equal(result.status, 0, `${args.join(' ')}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+  return JSON.parse(result.stdout);
+}

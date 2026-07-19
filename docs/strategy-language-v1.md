@@ -128,7 +128,8 @@ npm run strategy -- validate --source-file .\my-strategy.dsl
 npm run strategy -- save --source-file .\my-strategy.dsl
 npm run strategy -- list
 npm run strategy -- show --strategy my-strategy --version 1
-npm run strategy -- run --strategy my-strategy --version 1 --symbol AAPL --from 2025-01-01 --to 2025-12-31 --starting-cash 10000 --parameters '{"lookback":20}'
+npm run dataset -- list
+npm run strategy -- run --strategy my-strategy --version 1 --snapshot-id SNAPSHOT_ID --starting-cash 10000 --parameters '{"lookback":20}'
 npm run strategy -- report --run RUN_ID --format markdown
 npm run strategy -- report --run RUN_ID --format json
 npm run strategy -- reproduce --run RUN_ID
@@ -145,7 +146,7 @@ Commands emit one structured JSON object on success except Markdown report outpu
 | `GET /api/strategies` | List strategies and their saved versions. |
 | `GET /api/strategies/:id` | Get one strategy and its version history. |
 | `GET /api/strategies/:id/versions/:version` | Get exact source, AST/hash metadata, schema, and status. |
-| `POST /api/strategies/:id/versions/:version/backtests` | Run a saved version with symbol, dates, starting cash, timeframe, and parameters. |
+| `POST /api/strategies/:id/versions/:version/backtests` | Run a saved version with required `marketDataSnapshotId`, starting cash, and parameters. |
 | `GET /api/backtests` | List durable run history. |
 | `GET /api/backtests/:id` | Get a dedicated durable result. |
 | `GET /api/backtests/:id/report` | Get the structured JSON/Markdown report. |
@@ -163,14 +164,14 @@ When creating a strategy, an agent should:
 4. Bound every window parameter, declare a defensible warmup, and keep sizing within `(0, 1]`.
 5. Validate and inspect every diagnostic before saving.
 6. Save a new version rather than overwriting source. Verify the exact source hash and AST hash shown by the save response.
-7. Run the saved ID/version, record the exact parameter set and data provenance, and inspect fills as well as completed round trips.
+7. Select a persisted immutable dataset snapshot, run the saved ID/version with its snapshot ID, record the exact parameter set/data hash, and inspect fills as well as completed round trips.
 8. Reproduce the run before treating a result as stable.
 
 Do not ask the app to execute Python/JavaScript, add imports, call external data from strategy source, use negative lags, or edit a historical version. Do not describe fill count as trade count: a round trip normally contains a buy fill and a sell fill.
 
 ## Backtest interpretation checklist
 
-- Confirm the source hash, AST hash, language version, engine version, parameters, date range, timeframe, and provenance.
+- Confirm the source hash, AST hash, language version, engine version, parameters, dataset ID, snapshot ID/hash, date range, timeframe, adjustment status, and provenance.
 - Confirm warmup leaves enough eligible bars and that no signal uses the current bar in a supposedly prior-only threshold.
 - Compare strategy return with the separately labeled buy-and-hold benchmark, accounting for their different entry timing.
 - Review every fill, fee, pending signal timestamp, and execution timestamp.

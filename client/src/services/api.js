@@ -247,4 +247,74 @@ export async function getStrategyCapabilities() {
   return response.data.capabilities
 }
 
+export async function getMarketDataProviderCapabilities() {
+  const response = await request('/market-data/providers')
+  return response.data.capabilities
+}
+
+export async function previewDataset(providerId, input) {
+  const response = await request('/datasets/preview', {
+    method: 'POST',
+    body: JSON.stringify({ providerId, ...input })
+  })
+  return response.data.preview
+}
+
+export async function importDatasetPreview(previewId, name) {
+  const response = await request('/datasets/import', {
+    method: 'POST',
+    body: JSON.stringify({ previewId, name })
+  })
+  return response.data.dataset
+}
+
+export async function listDatasets(filters = {}) {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(filters)) if (value != null && value !== '') query.set(key, String(value))
+  const response = await request(`/datasets${query.size ? `?${query}` : ''}`)
+  return response.data.datasets
+}
+
+export async function getDataset(datasetId, { revisions = false } = {}) {
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}${revisions ? '?revisions=full' : ''}`)
+  return response.data.dataset
+}
+
+export async function getDatasetQuality(datasetId, revisionId = '') {
+  const query = revisionId ? `?revisionId=${encodeURIComponent(revisionId)}` : ''
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}/quality${query}`)
+  return response.data.quality
+}
+
+export async function listDatasetSnapshots(datasetId) {
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}/snapshots`)
+  return response.data.snapshots
+}
+
+export async function createDatasetSnapshot(datasetId) {
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}/snapshots`, { method: 'POST' })
+  return response.data
+}
+
+export async function verifyDatasetSnapshot(datasetId, snapshotId) {
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}/snapshots/${encodeURIComponent(snapshotId)}/verify`, { method: 'POST' })
+  return response.data.verification
+}
+
+export async function previewDatasetRefresh(datasetId, input) {
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}/refresh/preview`, {
+    method: 'POST',
+    body: JSON.stringify(input)
+  })
+  return response.data.preview
+}
+
+export async function persistDatasetRefresh(datasetId, previewId, name) {
+  const response = await request(`/datasets/${encodeURIComponent(datasetId)}/refresh`, {
+    method: 'POST',
+    body: JSON.stringify({ previewId, name })
+  })
+  return response.data.dataset
+}
+
 export { normalizePortfolio }

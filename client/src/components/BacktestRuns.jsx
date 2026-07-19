@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getBacktest, listBacktests, reproduceBacktest } from '../services/api'
 import { reproductionRelationship, shortRunId } from '../utils/runIdentity'
+import { SourceBadge } from './DatasetWorkbench'
 
 function percent(value) {
   return value == null ? 'n/a' : `${(Number(value) * 100).toFixed(2)}%`
@@ -57,6 +58,7 @@ function RunHistory({ runs, navigate, loading }) {
             <span>{run.metrics ? `${percent(run.metrics.totalReturn)} return · ${run.metrics.fillCount ?? run.metrics.tradeCount} fills` : run.failure?.message}</span>
             <span>{timestamp(run.timestamps?.createdAt)} · run {shortRunId(run.id)}</span>
             <code>source {run.strategy.contentHash?.slice(0, 12) || 'legacy'}</code>
+            <code>dataset {run.data.datasetId || 'legacy-cache'} · snapshot {run.data.snapshot?.id?.slice(0, 16) || 'unavailable'}</code>
             {reproductionRelationship(run) && <span>{reproductionRelationship(run)}</span>}
           </button>
         ))}
@@ -109,6 +111,7 @@ function BacktestRuns({ runId, navigate }) {
   const metrics = run.metrics || report?.metrics
   const fills = report?.fills || report?.trades || []
   const equity = report?.histories?.equity || []
+  const providerKind = report?.marketData?.dataset?.providerKind || (report?.marketData?.sources?.includes('DEMO') ? 'demo' : null)
   const metricItems = [
     ['Strategy return', percent(metrics?.totalReturn)],
     ['Buy & hold', percent(metrics?.buyAndHoldReturn)],
@@ -145,6 +148,14 @@ function BacktestRuns({ runId, navigate }) {
         </div>
         <span className={`run-state run-state-${run.state}`}>{run.state}</span>
       </div>
+
+      <section className={`run-dataset-proof ${providerKind === 'demo' ? 'dataset-identity-demo' : ''}`}>
+        {providerKind ? <SourceBadge kind={providerKind} /> : <span className="dataset-source-badge">LEGACY CACHE SNAPSHOT</span>}
+        {providerKind === 'demo' && <strong>SYNTHETIC DEMO DATA — NOT REAL MARKET HISTORY</strong>}
+        <span>Dataset {run.data.datasetId || report?.marketData?.dataset?.id || 'legacy-cache'}</span>
+        <span>Immutable snapshot</span><code>{run.data.snapshot?.id || report?.marketData?.snapshotId}</code>
+        <span>Content hash</span><code>{run.data.snapshot?.hash || report?.marketData?.hash}</code>
+      </section>
 
       {error && <div className="error-message">{error}</div>}
       {run.state === 'failed' && <div className="error-message">{run.failure?.code}: {run.failure?.message}</div>}

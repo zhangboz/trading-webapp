@@ -21,19 +21,24 @@ test('experiment CLI previews, runs, reports, verifies, reproduces, and compares
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'experiment-cli-'));
   const databasePath = path.join(directory, 'test.db');
   const script = path.join(__dirname, 'experiment-cli.js');
+  const datasetScript = path.join(__dirname, 'dataset-cli.js');
   const env = { ...process.env, TRADING_DB_PATH: databasePath };
   const invoke = args => childProcess.execFileSync(process.execPath, [script, ...args], {
     env, cwd: path.join(__dirname, '..'), encoding: 'utf8', timeout: 30000
   }).trim();
-  const spec = JSON.stringify({
-    type: 'parameter-sweep', strategyId: 'sma-crossover', strategyVersion: 1,
-    symbol: 'AAPL', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31',
-    startingCash: 10000, searchSpace: { fastPeriod: [5, 10], slowPeriod: [20, 30] },
-    objective: 'total-return'
-  });
   try {
     const capabilities = JSON.parse(invoke(['capabilities']));
     assert.equal(capabilities.contract, 'TradingDslCapabilityManifest');
+    const datasetList = JSON.parse(childProcess.execFileSync(process.execPath, [datasetScript, 'list'], {
+      env, cwd: path.join(__dirname, '..'), encoding: 'utf8', timeout: 30000
+    }));
+    const snapshotId = datasetList.data.datasets.find(dataset => dataset.provider.kind === 'demo').currentSnapshot.id;
+    const spec = JSON.stringify({
+      type: 'parameter-sweep', strategyId: 'sma-crossover', strategyVersion: 1,
+      marketDataSnapshotId: snapshotId,
+      startingCash: 10000, searchSpace: { fastPeriod: [5, 10], slowPeriod: [20, 30] },
+      objective: 'total-return'
+    });
     const preview = JSON.parse(invoke(['preview', '--spec', spec]));
     assert.equal(preview.workload.candidateCount, 4);
     const completed = JSON.parse(invoke(['run', '--spec', spec]));
@@ -41,6 +46,10 @@ test('experiment CLI previews, runs, reports, verifies, reproduces, and compares
     assert.equal(completed.result.leaderboard.length, 4);
     const status = JSON.parse(invoke(['status', '--experiment-id', completed.id]));
     assert.equal(status.state, 'completed');
+    assert.equal(Object.hasOwn(status, 'result'), false);
+    const evaluations = JSON.parse(invoke(['evaluations', '--experiment-id', completed.id, '--page', '1', '--limit', '2']));
+    assert.equal(evaluations.items.length, 2);
+    assert.equal(evaluations.items.every(item => !Object.hasOwn(item, 'histories')), true);
     const report = JSON.parse(invoke(['report', '--experiment-id', completed.id]));
     assert.equal(report.report.spec.marketData.hash, completed.spec.marketData.hash);
     const verification = JSON.parse(invoke(['snapshot-verify', '--snapshot-id', completed.spec.marketData.snapshotId]));

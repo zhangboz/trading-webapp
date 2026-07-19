@@ -6,13 +6,14 @@ import {
   getExperimentReport,
   getExperimentStatus,
   getStrategyVersion,
+  listDatasets,
   listExperimentEvaluations,
   listExperiments,
   listStrategies,
   previewExperiment
 } from '../services/api'
-import { localDateOffset } from '../utils/localDate'
 import { shortRunId } from '../utils/runIdentity'
+import { DatasetIdentity, SourceBadge } from './DatasetWorkbench'
 
 const terminalStates = new Set(['completed', 'failed', 'cancelled'])
 
@@ -195,6 +196,14 @@ function ExperimentResult({ experiment, report, source }) {
         <span className="experiment-hash">{spec.hash.slice(0, 14)}</span>
       </section>
 
+      <section className={`experiment-dataset-proof ${spec.marketData.dataset?.providerKind === 'demo' ? 'dataset-identity-demo' : ''}`}>
+        <SourceBadge kind={spec.marketData.dataset?.providerKind || 'real-provider'} />
+        {spec.marketData.dataset?.providerKind === 'demo' && <strong>SYNTHETIC DEMO DATA — NOT REAL MARKET HISTORY</strong>}
+        <span>{spec.marketData.symbol} · {spec.marketData.timeframe} · {spec.marketData.barCount.toLocaleString()} bars</span>
+        <code>{spec.marketData.snapshotId}</code>
+        <code>{spec.marketData.hash}</code>
+      </section>
+
       <MetricGrid metrics={headline} label={spec.type === 'walk-forward' ? 'Aggregated out-of-sample metrics' : 'Selected in-sample candidate metrics'} />
       {result.lockedTest && <MetricGrid metrics={result.lockedTest.metrics} label="Final untouched locked-test metrics" />}
 
@@ -288,18 +297,22 @@ function ExperimentDetail({ experimentId, navigate }) {
     </section>}
     {experiment.state === 'failed' && <div className="error-message"><strong>{experiment.failure?.code}</strong>: {experiment.failure?.message}</div>}
     {experiment.state === 'cancelled' && <section className="card empty-card-state"><h2>Experiment cancelled</h2><p>Completed child evaluations remain associated with this experiment for audit.</p></section>}
-    {experiment.state === 'completed' && <ExperimentResult experiment={experiment} report={report} source={source} />}
+    {experiment.state === 'completed' && (experiment.result
+      ? <ExperimentResult experiment={experiment} report={report} source={source} />
+      : <div className="card workbench-loading">Loading completed experiment evidence…</div>)}
   </div>
 }
 
 function ExperimentBuilder({ onCreated }) {
   const [mode, setMode] = useState('quick')
   const [strategies, setStrategies] = useState([])
+  const [datasets, setDatasets] = useState([])
+  const [datasetId, setDatasetId] = useState('')
   const [strategyId, setStrategyId] = useState('')
   const [strategy, setStrategy] = useState(null)
   const [grid, setGrid] = useState({})
   const [form, setForm] = useState({
-    symbol: 'AAPL', startDate: localDateOffset(-3), endDate: localDateOffset(0), startingCash: '10000',
+    startingCash: '10000',
     type: 'walk-forward', objective: 'total-return', selectionProfile: 'baseline', stressProfile: 'conservative',
     walkMode: 'rolling', trainingBars: '126', validationBars: '42', stepBars: '42', lockedTestBars: '42'
   })
@@ -315,6 +328,14 @@ function ExperimentBuilder({ onCreated }) {
   }, [])
 
   useEffect(() => {
+    listDatasets().then(items => {
+      setDatasets(items)
+      const preferred = items.find(item => item.provider.kind !== 'demo') || items[0]
+      setDatasetId(preferred?.id || '')
+    }).catch(requestError => setError(requestError.message))
+  }, [])
+
+  useEffect(() => {
     const selected = strategies.find(item => item.id === strategyId)
     if (!selected) return
     getStrategyVersion(selected.id, selected.latestVersion).then(item => {
@@ -324,17 +345,17 @@ function ExperimentBuilder({ onCreated }) {
     }).catch(requestError => setError(requestError.message))
   }, [strategies, strategyId])
 
+  const selectedDataset = datasets.find(item => item.id === datasetId) || null
+
   const buildInput = () => {
     if (!strategy) throw new Error('Choose a saved strategy version')
+    if (!selectedDataset?.currentSnapshot?.id) throw new Error('Choose a persisted immutable dataset snapshot')
     const type = mode === 'quick' ? 'parameter-sweep' : form.type
     return {
       type,
       strategyId: strategy.id,
       strategyVersion: strategy.version,
-      symbol: form.symbol,
-      timeframe: '1d',
-      startDate: form.startDate,
-      endDate: form.endDate,
+      marketDataSnapshotId: selectedDataset.currentSnapshot.id,
       startingCash: Number(form.startingCash),
       searchSpace: parseGrid(strategy.parameterSchema, grid),
       objective: form.objective,
@@ -363,15 +384,14 @@ function ExperimentBuilder({ onCreated }) {
     <div className="experiment-builder-heading"><div><p className="card-title">New controlled study</p><h2>Design an experiment before reading the outcome</h2><p>Make the grid, validation windows, objective, and costs explicit. The preview is the research contract.</p></div><div className="experiment-mode-switch" role="group" aria-label="Experiment setup mode"><button type="button" className={mode === 'quick' ? 'active' : ''} onClick={() => { setMode('quick'); setPreview(null) }}>Quick robustness check</button><button type="button" className={mode === 'advanced' ? 'active' : ''} onClick={() => { setMode('advanced'); setPreview(null) }}>Advanced experiment</button></div></div>
     {error && <div className="error-message">{error}</div>}
     <div className="experiment-form-grid">
+      <label className="experiment-dataset-select"><span>Immutable dataset snapshot</span><select value={datasetId} onChange={event => { setDatasetId(event.target.value); setPreview(null) }}><option value="">Choose a dataset</option>{datasets.map(item => <option key={item.id} value={item.id}>{item.provider.kind === 'demo' ? '[SYNTHETIC DEMO]' : item.provider.kind === 'csv' ? '[CSV IMPORT]' : '[REAL PROVIDER]'} {item.name} · {item.symbol} {item.timeframe}</option>)}</select></label>
       <label><span>Saved strategy</span><select value={strategyId} onChange={event => setStrategyId(event.target.value)}>{strategies.map(item => <option key={item.id} value={item.id}>{item.name} · v{item.latestVersion}</option>)}</select></label>
-      <label><span>Symbol</span><input value={form.symbol} onChange={event => { setForm(previous => ({ ...previous, symbol: event.target.value.toUpperCase() })); setPreview(null) }} /></label>
-      <label><span>Start date</span><input type="date" value={form.startDate} onChange={event => { setForm(previous => ({ ...previous, startDate: event.target.value })); setPreview(null) }} /></label>
-      <label><span>End date</span><input type="date" value={form.endDate} onChange={event => { setForm(previous => ({ ...previous, endDate: event.target.value })); setPreview(null) }} /></label>
       <label><span>Starting cash</span><input type="number" min="100" value={form.startingCash} onChange={event => { setForm(previous => ({ ...previous, startingCash: event.target.value })); setPreview(null) }} /></label>
       <label><span>Selection objective</span><select value={form.objective} onChange={event => { setForm(previous => ({ ...previous, objective: event.target.value })); setPreview(null) }}><option value="total-return">Total return</option><option value="excess-return">Excess return</option><option value="sharpe-ratio">Sharpe ratio</option><option value="calmar-ratio">Calmar ratio</option></select></label>
       <label><span>Selection costs</span><select value={form.selectionProfile} onChange={event => setForm(previous => ({ ...previous, selectionProfile: event.target.value }))}><option value="baseline">Baseline costs</option><option value="conservative">Conservative costs</option></select></label>
       <label><span>Stress costs</span><select value={form.stressProfile} onChange={event => setForm(previous => ({ ...previous, stressProfile: event.target.value }))}><option value="conservative">Conservative costs</option><option value="baseline">Baseline costs</option></select></label>
     </div>
+    {selectedDataset ? <DatasetIdentity dataset={selectedDataset} compact /> : <div className="inline-notice">Create or import a dataset before launching an experiment.</div>}
     {mode === 'advanced' && <div className="experiment-advanced-grid"><label><span>Protocol</span><select value={form.type} onChange={event => { setForm(previous => ({ ...previous, type: event.target.value })); setPreview(null) }}><option value="walk-forward">Walk-forward validation</option><option value="parameter-sweep">Single-period parameter sweep</option></select></label>{form.type === 'walk-forward' && <><label><span>Window style</span><select value={form.walkMode} onChange={event => setForm(previous => ({ ...previous, walkMode: event.target.value }))}><option value="rolling">Rolling training</option><option value="expanding">Expanding training</option></select></label><label><span>Training bars</span><input type="number" value={form.trainingBars} onChange={event => setForm(previous => ({ ...previous, trainingBars: event.target.value }))} /></label><label><span>Validation bars</span><input type="number" value={form.validationBars} onChange={event => setForm(previous => ({ ...previous, validationBars: event.target.value }))} /></label><label><span>Step bars</span><input type="number" value={form.stepBars} onChange={event => setForm(previous => ({ ...previous, stepBars: event.target.value }))} /></label><label><span>Locked test bars</span><input type="number" value={form.lockedTestBars} onChange={event => setForm(previous => ({ ...previous, lockedTestBars: event.target.value }))} /></label></>}</div>}
     <fieldset className="experiment-grid-editor"><legend>Visible, editable parameter grid</legend>{Object.entries(strategy?.parameterSchema?.properties || {}).map(([name, definition]) => <label key={name}><span>{name}</span><input value={grid[name] || ''} onChange={event => { setGrid(previous => ({ ...previous, [name]: event.target.value })); setPreview(null) }} /><small>Comma-separated {definition.type} values · default {String(definition.default)}</small></label>)}</fieldset>
     <div className="experiment-actions"><button type="button" onClick={previewWorkload} disabled={Boolean(busy)}>{busy === 'preview' ? 'Previewing…' : 'Preview workload'}</button><button type="button" className="primary" onClick={launch} disabled={!preview || Boolean(busy)}>{busy === 'launch' ? 'Launching…' : 'Launch immutable experiment'}</button></div>

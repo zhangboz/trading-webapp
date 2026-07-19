@@ -7,6 +7,7 @@ const { parseArguments } = require('./backtest-cli');
 test('CLI accepts required experiment fields and JSON strategy parameters', () => {
   const parsed = parseArguments([
     '--strategy', 'sma-crossover',
+    '--snapshot-id', 'mds_fixture',
     '--symbol', 'AAPL',
     '--from', '2025-01-01',
     '--to', '2025-12-31',
@@ -14,6 +15,7 @@ test('CLI accepts required experiment fields and JSON strategy parameters', () =
     '--parameters', '{"fastPeriod":10,"slowPeriod":30}'
   ]);
   assert.equal(parsed.strategy.id, 'sma-crossover');
+  assert.equal(parsed.marketDataSnapshotId, 'mds_fixture');
   assert.deepEqual(parsed.strategy.parameters, { fastPeriod: 10, slowPeriod: 30 });
   assert.equal(parsed.symbol, 'AAPL');
   assert.equal(parsed.startDate, '2025-01-01');

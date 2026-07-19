@@ -26,6 +26,8 @@ function parseRoute() {
   if (path.startsWith('runs/')) return { page: 'runs', runId: decodeURIComponent(path.slice(5)) }
   if (path === 'experiments') return { page: 'experiments' }
   if (path.startsWith('experiments/')) return { page: 'experiments', experimentId: decodeURIComponent(path.slice(12)) }
+  if (path === 'datasets') return { page: 'datasets' }
+  if (path.startsWith('datasets/')) return { page: 'datasets', datasetId: decodeURIComponent(path.slice(9)) }
   return { page: 'trade' }
 }
 
@@ -35,6 +37,8 @@ function routeHash(route) {
   if (route.page === 'runs') return '#/runs'
   if (route.page === 'experiments' && route.experimentId) return `#/experiments/${encodeURIComponent(route.experimentId)}`
   if (route.page === 'experiments') return '#/experiments'
+  if (route.page === 'datasets' && route.datasetId) return `#/datasets/${encodeURIComponent(route.datasetId)}`
+  if (route.page === 'datasets') return '#/datasets'
   return '#/'
 }
 

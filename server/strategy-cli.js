@@ -54,6 +54,7 @@ function runInput(values) {
   return {
     strategyId: values.strategy,
     strategyVersion: values.version,
+    marketDataSnapshotId: values['snapshot-id'],
     symbol: values.symbol,
     startDate: values.from,
     endDate: values.to,
@@ -65,6 +66,8 @@ function runInput(values) {
 
 function compactRun(run) {
   return {
+    contract: 'BacktestCliRun',
+    version: 1,
     runId: run.id,
     state: run.state,
     strategy: run.strategy,
@@ -73,6 +76,9 @@ function compactRun(run) {
     dateRange: run.dateRange,
     data: {
       source: run.data.source,
+      datasetId: run.data.datasetId,
+      snapshotId: run.data.snapshot?.id,
+      snapshotHash: run.data.snapshot?.hash,
       barCount: run.data.provenance?.barCount,
       firstTimestamp: run.data.provenance?.firstTimestamp,
       lastTimestamp: run.data.provenance?.lastTimestamp
@@ -117,7 +123,7 @@ async function main() {
         ? { strategy: service.getStrategyVersion(values.strategy, Number(values.version)) }
         : { strategy: service.getStrategy(values.strategy) };
     } else if (command === 'run') {
-      requireOnly(values, ['strategy', 'version', 'symbol', 'from', 'to', 'timeframe', 'starting-cash', 'parameters']);
+      requireOnly(values, ['strategy', 'version', 'snapshot-id', 'symbol', 'from', 'to', 'timeframe', 'starting-cash', 'parameters']);
       output = compactRun(service.runSavedStrategy(runInput(values)));
       if (output.state !== 'completed') process.exitCode = 2;
     } else if (command === 'report') {

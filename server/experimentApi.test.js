@@ -11,12 +11,17 @@ let server;
 let closeDatabase;
 let initialize;
 let temporaryDirectory;
+let marketDataSnapshotId;
 
 test.before(async () => {
   temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trading-experiment-api-'));
   process.env.TRADING_DB_PATH = path.join(temporaryDirectory, 'test.db');
-  ({ app: api, closeDatabase, initDB: initialize } = require('./index'));
+  let getBacktestService;
+  ({ app: api, closeDatabase, initDB: initialize, getBacktestService } = require('./index'));
   await initialize({ silent: true });
+  marketDataSnapshotId = getBacktestService().resolveMarketDataSnapshot({
+    symbol: 'AAPL', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31', startingCash: 10000
+  }).id;
   await new Promise((resolve, reject) => {
     server = api.listen(0, '127.0.0.1', resolve);
     server.once('error', reject);
@@ -52,7 +57,7 @@ function input(overrides = {}) {
   return {
     type: 'parameter-sweep',
     strategyId: 'sma-crossover', strategyVersion: 1,
-    symbol: 'AAPL', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31',
+    marketDataSnapshotId,
     startingCash: 10000,
     searchSpace: { fastPeriod: [5, 10], slowPeriod: [20, 30] },
     objective: 'total-return',

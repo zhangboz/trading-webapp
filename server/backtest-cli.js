@@ -14,7 +14,7 @@ function parseArguments(argv) {
 
   const known = new Set([
     'strategy', 'strategy-version', 'symbol', 'from', 'to', 'timeframe',
-    'starting-cash', 'parameters', 'fast-period', 'slow-period'
+    'starting-cash', 'parameters', 'fast-period', 'slow-period', 'snapshot-id'
   ]);
   const unknown = Object.keys(values).filter(key => !known.has(key));
   if (unknown.length) throw new Error(`Unknown option(s): ${unknown.map(key => `--${key}`).join(', ')}`);
@@ -36,10 +36,11 @@ function parseArguments(argv) {
       version: values['strategy-version'] ?? 1,
       parameters
     },
+    marketDataSnapshotId: values['snapshot-id'],
     symbol: values.symbol,
     startDate: values.from,
     endDate: values.to,
-    timeframe: values.timeframe || '1d',
+    timeframe: values.timeframe || (values['snapshot-id'] ? undefined : '1d'),
     startingCash: values['starting-cash'] ?? 10000
   };
 }
@@ -50,7 +51,20 @@ async function main() {
     const input = parseArguments(process.argv.slice(2));
     serverModule = require('./index');
     await serverModule.initDB({ silent: true });
-    const run = serverModule.getBacktestService().runBacktest(input);
+    const service = serverModule.getBacktestService();
+    const run = input.marketDataSnapshotId
+      ? service.runSavedStrategy({
+        strategyId: input.strategy.id,
+        strategyVersion: input.strategy.version,
+        parameters: input.strategy.parameters,
+        marketDataSnapshotId: input.marketDataSnapshotId,
+        symbol: input.symbol,
+        startDate: input.startDate,
+        endDate: input.endDate,
+        timeframe: input.timeframe,
+        startingCash: input.startingCash
+      })
+      : service.runBacktest(input);
     const summary = {
       runId: run.id,
       state: run.state,
@@ -60,6 +74,9 @@ async function main() {
       dateRange: run.dateRange,
       data: {
         source: run.data.source,
+        datasetId: run.data.datasetId,
+        snapshotId: run.data.snapshot?.id,
+        snapshotHash: run.data.snapshot?.hash,
         normalizedSchemaVersion: run.data.provenance?.normalizedSchemaVersion,
         barCount: run.data.provenance?.barCount,
         firstTimestamp: run.data.provenance?.firstTimestamp,

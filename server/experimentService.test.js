@@ -57,18 +57,22 @@ async function harness({ count = 70, autoStart = true } = {}) {
     queryAll, queryOne, runSQL, write,
     loadMarketBars: () => bars.map(item => ({ ...item, provenance: { ...item.provenance } }))
   });
+  const marketDataSnapshotId = backtestService.resolveMarketDataSnapshot({
+    symbol: 'TEST', timeframe: '1d', startDate: bars[0].timestamp.slice(0, 10),
+    endDate: bars.at(-1).timestamp.slice(0, 10), startingCash: 10000
+  }).id;
   const experimentService = createExperimentService({
     queryAll, queryOne, runSQL, write, backtestService, autoStart
   });
-  return { database, queryAll, queryOne, runSQL, write, bars, backtestService, experimentService, queries };
+  return { database, queryAll, queryOne, runSQL, write, bars, backtestService, experimentService, queries, marketDataSnapshotId };
 }
 
-function sweepInput(overrides = {}) {
+function sweepInput(marketDataSnapshotId, overrides = {}) {
   return {
     type: 'parameter-sweep',
     strategyId: 'sma-crossover',
     strategyVersion: 1,
-    symbol: 'TEST', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31',
+    marketDataSnapshotId,
     startingCash: 10000,
     searchSpace: { fastPeriod: [2, 3], slowPeriod: [5, 8] },
     objective: 'total-return',
@@ -79,10 +83,10 @@ function sweepInput(overrides = {}) {
 test('durable worker completes an experiment with progress, child evaluations, report, comparison, and reproduction', async () => {
   const h = await harness();
   try {
-    const preview = h.experimentService.previewExperiment(sweepInput());
+    const preview = h.experimentService.previewExperiment(sweepInput(h.marketDataSnapshotId));
     assert.equal(preview.workload.candidateCount, 4);
     assert.equal(preview.workload.totalEvaluations, 5);
-    const created = h.experimentService.createExperiment(sweepInput());
+    const created = h.experimentService.createExperiment(sweepInput(h.marketDataSnapshotId));
     assert.equal(created.state, 'queued');
     const completed = await h.experimentService.waitForExperiment(created.id);
     assert.equal(completed.state, 'completed');
@@ -118,7 +122,7 @@ test('durable worker completes an experiment with progress, child evaluations, r
 test('queued and actively running experiments can be cancelled durably between evaluations', async () => {
   const queuedHarness = await harness({ autoStart: false });
   try {
-    const queued = queuedHarness.experimentService.createExperiment(sweepInput());
+    const queued = queuedHarness.experimentService.createExperiment(sweepInput(queuedHarness.marketDataSnapshotId));
     const cancelled = queuedHarness.experimentService.cancelExperiment(queued.id);
     assert.equal(cancelled.state, 'cancelled');
     assert.ok(cancelled.timestamps.completedAt);
@@ -131,7 +135,7 @@ test('queued and actively running experiments can be cancelled durably between e
   try {
     const values = Array.from({ length: 10 }, (_, index) => index + 2);
     const slow = Array.from({ length: 10 }, (_, index) => index + 20);
-    const created = runningHarness.experimentService.createExperiment(sweepInput({
+    const created = runningHarness.experimentService.createExperiment(sweepInput(runningHarness.marketDataSnapshotId, {
       searchSpace: { fastPeriod: values, slowPeriod: slow }
     }));
     let current;
@@ -155,7 +159,7 @@ test('queued and actively running experiments can be cancelled durably between e
 test('worker failures are structured and interrupted work is safely requeued on restart', async () => {
   const h = await harness({ autoStart: false });
   try {
-    const created = h.experimentService.createExperiment(sweepInput());
+    const created = h.experimentService.createExperiment(sweepInput(h.marketDataSnapshotId));
     h.runSQL("UPDATE experiment_specs SET strategy_ast_json = '{\"contract\":\"Broken\"}' WHERE id = ?", [created.specId]);
     await h.experimentService.stop();
     const failingService = createExperimentService({
@@ -170,7 +174,7 @@ test('worker failures are structured and interrupted work is safely requeued on 
 
     const recoveryHarness = await harness({ autoStart: false });
     try {
-      const interrupted = recoveryHarness.experimentService.createExperiment(sweepInput());
+      const interrupted = recoveryHarness.experimentService.createExperiment(sweepInput(recoveryHarness.marketDataSnapshotId));
       recoveryHarness.runSQL("UPDATE experiments SET state = 'running', completed_evaluations = 2, progress_percentage = 40 WHERE id = ?", [interrupted.id]);
       recoveryHarness.runSQL(`INSERT INTO experiment_evaluations (
         id, experiment_id, sequence, role, parameters_json, execution_profile_json,
@@ -200,7 +204,7 @@ test('worker failures are structured and interrupted work is safely requeued on 
 test('status polling and evaluation pages stay bounded for one thousand large child evaluations', async () => {
   const h = await harness({ autoStart: false });
   try {
-    const created = h.experimentService.createExperiment(sweepInput());
+    const created = h.experimentService.createExperiment(sweepInput(h.marketDataSnapshotId));
     const insert = h.database.prepare(`INSERT INTO experiment_evaluations (
       id, experiment_id, sequence, role, fold, candidate_index,
       parameters_json, execution_profile_json, data_json, metrics_json,

@@ -30,13 +30,48 @@ Never commit `.env`; it is ignored by Git.
 ## Demo market data
 
 When `price_cache` is empty, the server seeds roughly three years of
-deterministic weekday demo prices for AAPL, MSFT, NVDA, TSLA, and SPY. It never
+deterministic exchange-session demo prices for AAPL, MSFT, NVDA, TSLA, and SPY. It never
 adds the seed to a nonempty cache. Responses identify seeded records as demo
 data, and the UI displays a demo-data badge. This makes a fresh checkout
 testable offline; it is not a claim about current or historical market prices.
 
-With an API key configured, normal search/refresh flows can add real market
-data. The app falls back to cached data if an external service is unavailable.
+The Datasets UI repeats a red **SYNTHETIC DEMO DATA** warning and every dataset,
+snapshot, backtest, and experiment retains its source category. A configured
+provider never changes a demo dataset into real data; it creates a separately
+identified provider dataset.
+
+## Market Data Foundation v4
+
+Open **Strategy workbench → Datasets** to inspect or create historical inputs.
+The catalog distinguishes three source classes:
+
+- **Demo**: deterministic synthetic daily bars. These are never described as
+  observed, raw, or adjusted real prices.
+- **CSV import**: user-supplied daily or one-minute OHLCV with an explicit
+  `raw` or `provider-adjusted` declaration. The app does not calculate an
+  adjustment.
+- **Real provider**: optional Tiingo end-of-day data fetched only when
+  `TIINGO_API_KEY` is configured. Raw and Tiingo-adjusted fields remain
+  separate and the key is sent only in the authorization header.
+
+Every ingestion is previewed through a versioned provider adapter, pinned
+US-equity session calendar, and quality pipeline before persistence. Invalid
+bars are rejected; valid previews become immutable dataset revisions and
+content-addressed snapshots. Quality reports show expected/observed/missing
+bars while keeping weekends and exchange holidays separate from actual gaps.
+
+The built-in calendar covers regular US-equity core sessions in
+`America/New_York`: 9:30 a.m.–4:00 p.m. ET, or 9:30 a.m.–1:00 p.m. on pinned
+early closes. It handles weekends, standard holidays, known exceptional
+closures, daylight-saving transitions, and 390/210 expected one-minute bars.
+It is audited for 1990–2035; pre-market, after-hours, and unscheduled closures
+not in the pinned table are outside its contract.
+
+CSV examples, provider semantics, API contracts, quality rules, limits, and
+snapshot behavior are documented in
+[Market Data Foundation v4](docs/market-data-foundation-v4.md). The Tiingo
+adapter follows Tiingo's [official EOD documentation](https://www.tiingo.com/documentation/end-of-day),
+and the calendar is pinned against the [official NYSE hours and holiday calendar](https://www.nyse.com/trade/hours-calendars).
 
 ## What is authoritative
 
@@ -65,12 +100,15 @@ npm run client   Start only Vite, bound to localhost
 npm run build    Create the production client build
 npm test         Run the complete server test suite
 npm run strategy Validate, save, list, run, report, or reproduce DSL strategies
+npm run dataset  Inspect providers; preview/import/list/verify datasets and snapshots
+npm run experiment Preview, launch, poll, page, report, compare, or reproduce experiments
 npm run backtest Run the legacy SMA-compatible backtest command
 ```
 
 ## Programmable Strategy Workbench
 
-Open **Strategy workbench** in the application header. The durable **Strategies**
+Open **Strategy workbench** in the application header. **Datasets** is the
+required first stop for trusted research inputs. The durable **Strategies**
 view provides seeded SMA crossover, RSI mean-reversion, and price-channel
 examples; exact-source editing; compiler diagnostics; immutable saves; parameter
 inputs; and run settings. **Backtest runs** keeps run history and dedicated result
@@ -80,7 +118,8 @@ assumptions, provenance, and JSON/Markdown reports.
 Strategies use restricted Trading DSL v1. It is parsed to a canonical AST and
 interpreted by fixed built-ins; it cannot execute JavaScript/Python, import code,
 or access the network, filesystem, processes, environment, clock, or randomness.
-Signals use completed bars and execute at the next bar open. Every run snapshots
+Signals use completed bars and execute at the next bar open. Every new
+saved-strategy run explicitly selects an immutable dataset snapshot and snapshots
 the exact immutable source/version, language/engine versions, hashes, normalized
 parameters, settings, data provenance, accounting histories, assumptions, and
 complete fill ledger.
@@ -91,24 +130,23 @@ Use the shared service from a terminal (PowerShell examples):
 npm run strategy -- list
 npm run strategy -- validate --source-file .\my-strategy.dsl
 npm run strategy -- save --source-file .\my-strategy.dsl
-npm run strategy -- run --strategy sma-crossover --version 1 --symbol AAPL --from 2025-01-01 --to 2025-12-31 --starting-cash 10000 --parameters '{"fastPeriod":10,"slowPeriod":30}'
-npm run strategy -- report --run RUN_ID --format markdown
-npm run strategy -- reproduce --run RUN_ID
+npm run dataset -- list
+npm run strategy -- run --strategy sma-crossover --version 1 --snapshot-id SNAPSHOT_ID --starting-cash 10000 --parameters '{"fastPeriod":10,"slowPeriod":30}'
+npm run strategy -- report --run-id RUN_ID --format markdown
+npm run strategy -- reproduce --run-id RUN_ID
 ```
 
 Commands emit a compact structured result (or the requested report) and use the
 same compiler, interpreter, persistence, normalized data, and engine path as the
 API and browser. The default runtime database is `data/trading.db`. The legacy
-`npm run backtest -- --strategy sma-crossover ...` command remains compatible.
+command remains available for compatibility; pass `--snapshot-id` to route it
+through the explicit saved-strategy snapshot path.
 
 With the API running, launch a saved strategy through HTTP:
 
 ```powershell
 $body = @{
-  symbol = 'AAPL'
-  startDate = '2025-01-01'
-  endDate = '2025-12-31'
-  timeframe = '1d'
+  marketDataSnapshotId = 'SNAPSHOT_ID'
   startingCash = 10000
   parameters = @{ fastPeriod = 10; slowPeriod = 30 }
 } | ConvertTo-Json -Depth 4
@@ -121,14 +159,32 @@ Invoke-RestMethod http://127.0.0.1:3002/api/backtests?limit=20
 
 The report endpoint returns structured JSON plus human-readable Markdown. See
 [the complete language and agent guide](docs/strategy-language-v1.md),
-[the v2 architecture decision](docs/backtesting-architecture.md), and
+[the architecture decision](docs/backtesting-architecture.md),
+[the experiment and worker guide](docs/experiments.md),
+[the current project status](docs/project-status.md), and
 [the external-framework research brief](docs/framework-research.md).
 
-### Backtesting limitations
+## Experiments
 
-- The bundled feed contains deterministic daily demo bars, not actual market
-  history. Minute bars fit the normalized schema but no minute-data ingestion
-  adapter ships in v1.
+The **Experiments** tab runs bounded parameter sweeps or chronological
+walk-forward studies against an explicitly selected immutable snapshot. A
+single durable worker executes one experiment at a time, checkpoints progress
+between child evaluations, supports cancellation, and requeues interrupted work
+after restart. Completed results omit heavyweight child histories; status
+polling is compact and child summaries are lazy, filtered, and paginated.
+
+Warnings carry a scope such as selected result, aggregate out-of-sample,
+locked test, fold, experiment protocol, or individual candidate. Losing
+candidate warnings are not shown as unlabelled warnings on the winner.
+
+See [Experiments and worker lifecycle](docs/experiments.md) for API/CLI commands,
+metrics, persistence, reproduction, resource limits, and interpretation.
+
+### Backtesting and data limitations
+
+- The bundled feed is synthetic daily demo data. The CSV adapter accepts daily
+  and one-minute bars, while the optional Tiingo adapter is daily-only; daily
+  data is never relabelled or expanded into intraday bars.
 - The reference engine uses whole shares, long-only positions, next-bar-open
   fills, configurable all-cash/percent sizing, basic risk exits, and simplified
   fee assumptions. It does not model liquidity, partial fills, latency, taxes,
@@ -138,6 +194,10 @@ The report endpoint returns structured JSON plus human-readable Markdown. See
 - `fillCount` counts executions; `completedRoundTrips` counts closed buy/sell
   pairs. The separate buy-and-hold benchmark enters at the first bar open,
   unlike a DSL strategy's next-bar entry, and reports label that distinction.
+- The session calendar covers regular US-equity core hours, not pre-market,
+  after-hours, auctions, halt calendars, or every possible unscheduled closure.
+- Corporate-action adjustments are accepted only when explicitly supplied by
+  a provider or declared by the CSV importer; the app never invents them.
 - Live brokers, real-money execution, shorts, options, news, MCP, and model API
   calls are intentionally not implemented.
 

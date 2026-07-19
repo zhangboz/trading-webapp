@@ -1,6 +1,7 @@
 import StrategyEditor from './StrategyEditor'
 import BacktestRuns from './BacktestRuns'
 import ExperimentLab from './ExperimentLab'
+import DatasetWorkbench from './DatasetWorkbench'
 
 function StrategyWorkbench({ route, navigate }) {
   return (
@@ -11,6 +12,14 @@ function StrategyWorkbench({ route, navigate }) {
           <h1>Research strategies safely</h1>
         </div>
         <nav className="workbench-tabs" aria-label="Strategy workbench">
+          <button
+            type="button"
+            className={route.page === 'datasets' ? 'active' : ''}
+            aria-current={route.page === 'datasets' ? 'page' : undefined}
+            onClick={() => navigate({ page: 'datasets' })}
+          >
+            Datasets
+          </button>
           <button
             type="button"
             className={route.page === 'strategies' ? 'active' : ''}
@@ -38,7 +47,9 @@ function StrategyWorkbench({ route, navigate }) {
         </nav>
       </div>
 
-      {route.page === 'strategies' ? (
+      {route.page === 'datasets' ? (
+        <DatasetWorkbench datasetId={route.datasetId} navigate={navigate} />
+      ) : route.page === 'strategies' ? (
         <StrategyEditor navigate={navigate} />
       ) : route.page === 'runs' ? (
         <BacktestRuns runId={route.runId} navigate={navigate} />

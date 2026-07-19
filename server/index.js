@@ -1405,25 +1405,18 @@ app.get('/api/datasets', (req, res, next) => {
 
 app.post('/api/datasets/:id/refresh/preview', async (req, res, next) => {
   try {
-    const current = getMarketDatasetService().getDataset(String(req.params.id));
-    const preview = await getMarketDatasetService().previewDataset(current.provider.id, {
-      ...req.body,
-      symbol: current.symbol,
-      timeframe: current.timeframe,
-      timezone: current.timezone,
-      session: current.session,
-      adjustmentStatus: req.body?.adjustmentStatus || current.adjustmentStatus
-    });
-    res.json({ contract: 'MarketDatasetPreviewResponse', version: 1, data: { preview, refreshOf: current.id } });
+    const data = await getMarketDatasetService().previewRefresh(String(req.params.id), req.body);
+    res.json({ contract: 'MarketDatasetPreviewResponse', version: 1, data });
   } catch (error) { next(error); }
 });
 
 app.post('/api/datasets/:id/refresh', (req, res, next) => {
   try {
-    const dataset = getMarketDatasetService().persistPreview(String(req.body?.previewId || ''), {
-      datasetId: String(req.params.id),
-      name: req.body?.name || null
-    });
+    const dataset = getMarketDatasetService().refreshDataset(
+      String(req.params.id),
+      String(req.body?.previewId || ''),
+      { name: req.body?.name || null }
+    );
     res.status(201).json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
   } catch (error) { next(error); }
 });
@@ -1610,10 +1603,14 @@ app.get('/api/market-data-snapshots/:id', (req, res, next) => {
 
 app.post('/api/market-data-snapshots/:id/verify', (req, res, next) => {
   try {
+    const snapshotId = String(req.params.id);
+    const dataset = getMarketDatasetService().datasetForSnapshot(snapshotId);
     res.json({
       contract: 'MarketDataSnapshotVerificationResponse',
       version: 1,
-      data: { verification: getBacktestService().verifyMarketDataSnapshot(String(req.params.id)) }
+      data: { verification: dataset
+        ? getMarketDatasetService().verifySnapshot(dataset.id, snapshotId)
+        : getBacktestService().verifyMarketDataSnapshot(snapshotId) }
     });
   } catch (error) { next(error); }
 });

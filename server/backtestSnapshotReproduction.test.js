@@ -59,6 +59,8 @@ test('reproduction uses immutable stored bars after cache mutation and snapshots
     parameters: { fastPeriod: 2, slowPeriod: 3 },
     symbol: 'TEST', timeframe: '1d', startDate: '2026-01-01', endDate: '2026-01-07', startingCash: 10000
   };
+  const selectedSnapshot = service.resolveMarketDataSnapshot(input);
+  input.marketDataSnapshotId = selectedSnapshot.id;
   const first = service.runSavedStrategy(input);
   const duplicate = service.runSavedStrategy(input);
   assert.equal(first.state, 'completed');

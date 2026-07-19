@@ -6,7 +6,8 @@ const { capabilityManifest } = require('./strategyRegistry');
 
 const COMMANDS = new Set([
   'capabilities', 'preview', 'create', 'run', 'list', 'status', 'cancel',
-  'results', 'report', 'compare', 'snapshot-verify', 'reproduce', 'evaluation-reproduce'
+  'results', 'evaluations', 'evaluation', 'report', 'compare', 'snapshot-verify',
+  'reproduce', 'evaluation-reproduce'
 ]);
 
 function parseFlags(argv) {
@@ -74,6 +75,7 @@ async function main() {
     await serverModule.initDB({ silent: true });
     const experiments = serverModule.getExperimentService();
     const backtests = serverModule.getBacktestService();
+    const datasets = serverModule.getMarketDatasetService();
     let output;
 
     if (command === 'capabilities') {
@@ -94,16 +96,24 @@ async function main() {
       output = { experiments: experiments.listExperiments({ limit: values.limit, state: values.state || null }) };
     } else if (command === 'status') {
       requireOnly(values, ['experiment-id']);
-      output = compactExperiment(experiments.getExperiment(values['experiment-id'], { includeResult: false }));
+      output = compactExperiment(experiments.getExperimentStatus(values['experiment-id']));
     } else if (command === 'cancel') {
       requireOnly(values, ['experiment-id']);
       output = compactExperiment(experiments.cancelExperiment(values['experiment-id']));
     } else if (command === 'results') {
-      requireOnly(values, ['experiment-id', 'evaluations']);
-      output = experiments.getExperiment(values['experiment-id'], {
-        includeResult: true,
-        includeEvaluations: booleanValue(values.evaluations)
+      requireOnly(values, ['experiment-id']);
+      output = experiments.getExperiment(values['experiment-id'], { includeResult: true });
+    } else if (command === 'evaluations') {
+      requireOnly(values, ['experiment-id', 'page', 'limit', 'role', 'fold']);
+      output = experiments.listEvaluationSummaries(values['experiment-id'], {
+        page: values.page || 1,
+        limit: values.limit || 25,
+        role: values.role || null,
+        fold: values.fold || null
       });
+    } else if (command === 'evaluation') {
+      requireOnly(values, ['experiment-id', 'evaluation-id']);
+      output = experiments.getEvaluation(values['experiment-id'], values['evaluation-id']);
     } else if (command === 'report') {
       requireOnly(values, ['experiment-id', 'format']);
       const report = experiments.getExperimentReport(values['experiment-id']);
@@ -118,7 +128,10 @@ async function main() {
       output = experiments.compareExperiments(jsonValue(values['experiment-ids'], '--experiment-ids'));
     } else if (command === 'snapshot-verify') {
       requireOnly(values, ['snapshot-id']);
-      output = backtests.verifyMarketDataSnapshot(values['snapshot-id']);
+      const dataset = datasets.datasetForSnapshot(values['snapshot-id']);
+      output = dataset
+        ? datasets.verifySnapshot(dataset.id, values['snapshot-id'])
+        : backtests.verifyMarketDataSnapshot(values['snapshot-id']);
     } else if (command === 'reproduce') {
       requireOnly(values, ['experiment-id', 'wait', 'timeout-ms']);
       const created = experiments.reproduceExperiment(values['experiment-id']);

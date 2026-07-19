@@ -9,7 +9,8 @@
     "test": "node --test",
     "backtest": "node backtest-cli.js",
     "strategy": "node strategy-cli.js",
-    "experiment": "node experiment-cli.js"
+    "experiment": "node experiment-cli.js",
+    "dataset": "node dataset-cli.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

@@ -1,0 +1,325 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  createDatasetSnapshot,
+  getDataset,
+  getDatasetQuality,
+  getMarketDataProviderCapabilities,
+  importDatasetPreview,
+  listDatasets,
+  listDatasetSnapshots,
+  persistDatasetRefresh,
+  previewDataset,
+  previewDatasetRefresh,
+  verifyDatasetSnapshot
+} from '../services/api'
+
+function dateTime(value) {
+  if (!value) return 'Not recorded'
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
+}
+
+function shortHash(value) {
+  return value ? `${value.slice(0, 14)}…${value.slice(-8)}` : 'Unavailable'
+}
+
+function percent(value) {
+  return value == null ? 'n/a' : `${(Number(value) * 100).toFixed(2)}%`
+}
+
+function SourceBadge({ kind }) {
+  const label = kind === 'demo' ? 'DEMO · SYNTHETIC' : kind === 'csv' ? 'CSV IMPORT' : 'REAL PROVIDER'
+  return <span className={`dataset-source-badge dataset-source-${kind}`}>{label}</span>
+}
+
+function DatasetIdentity({ dataset, compact = false }) {
+  if (!dataset) return null
+  return <div className={`dataset-identity ${dataset.provider.kind === 'demo' ? 'dataset-identity-demo' : ''}`}>
+    <div className="dataset-identity-heading">
+      <SourceBadge kind={dataset.provider.kind} />
+      <strong>{dataset.name}</strong>
+    </div>
+    {dataset.provider.kind === 'demo' && <p className="dataset-demo-warning">Synthetic demonstration prices — never observed market data.</p>}
+    <dl>
+      <div><dt>Market</dt><dd>{dataset.symbol} · {dataset.timeframe}</dd></div>
+      <div><dt>Available bars</dt><dd>{dataset.availableRange.barCount.toLocaleString()}</dd></div>
+      <div><dt>Coverage</dt><dd>{dataset.coverage.expectedBars.toLocaleString()} expected · {dataset.coverage.missingBars.toLocaleString()} missing</dd></div>
+      {!compact && <>
+        <div><dt>Adjustment</dt><dd>{dataset.adjustmentStatus}</dd></div>
+        <div><dt>Retrieved</dt><dd>{dateTime(dataset.retrievedAt)}</dd></div>
+        <div><dt>Snapshot hash</dt><dd><code title={dataset.currentSnapshot?.hash}>{shortHash(dataset.currentSnapshot?.hash)}</code></dd></div>
+      </>}
+    </dl>
+  </div>
+}
+
+function QualityReport({ quality }) {
+  if (!quality) return <p className="workbench-help">Quality evidence has not been loaded.</p>
+  const report = quality.report
+  return <section className="dataset-quality-report" aria-labelledby="dataset-quality-title">
+    <div className="section-heading-inline">
+      <div><p className="card-title">Pinned quality pipeline v{report.version}</p><h3 id="dataset-quality-title">{report.valid ? 'Valid for persistence' : 'Rejected or quarantined'}</h3></div>
+      <span className={`dataset-quality-state dataset-quality-${report.status}`}>{report.status}</span>
+    </div>
+    <div className="dataset-quality-metrics">
+      <div><span>Expected</span><strong>{report.coverage.expectedBars.toLocaleString()}</strong></div>
+      <div><span>Observed</span><strong>{report.coverage.observedBars.toLocaleString()}</strong></div>
+      <div><span>Missing</span><strong>{report.coverage.missingBars.toLocaleString()}</strong></div>
+      <div><span>Coverage</span><strong>{percent(report.coverage.coverageRatio)}</strong></div>
+      <div><span>Closed periods</span><strong>{report.coverage.closedMarketDays || 0}</strong></div>
+      <div><span>Unexpected</span><strong>{report.coverage.unexpectedBars || 0}</strong></div>
+    </div>
+    {[['Errors', report.errors], ['Warnings', report.warnings]].map(([label, items]) => <details key={label} open={label === 'Errors' && items.length > 0}>
+      <summary>{label} ({items.length})</summary>
+      {items.length ? <ol className="dataset-diagnostic-list">{items.map((item, index) => <li key={`${item.code}-${index}`}>
+        <code>{item.code}</code><span>{item.message}</span><pre>{JSON.stringify(item.evidence || {}, null, 2)}</pre>
+      </li>)}</ol> : <p>None.</p>}
+    </details>)}
+    <details><summary>Complete structured report</summary><pre>{JSON.stringify(report, null, 2)}</pre></details>
+  </section>
+}
+
+function PreviewCard({ preview, onPersist, busy, persistLabel = 'Persist immutable dataset' }) {
+  if (!preview) return null
+  return <section className={`dataset-preview-card ${preview.canPersist ? 'valid' : 'invalid'}`} aria-live="polite">
+    <div className="section-heading-inline">
+      <div><p className="card-title">Validation preview · nothing persisted yet</p><h3>{preview.request.symbol} · {preview.request.timeframe}</h3></div>
+      <SourceBadge kind={preview.provider.kind} />
+    </div>
+    {preview.provider.kind === 'demo' && <div className="dataset-demo-wall">SYNTHETIC DEMO DATA — NOT REAL PRICES</div>}
+    <div className="dataset-preview-grid">
+      <div><span>Available</span><strong>{preview.availableRange.barCount.toLocaleString()} bars</strong></div>
+      <div><span>Expected / missing</span><strong>{preview.quality.coverage.expectedBars.toLocaleString()} / {preview.quality.coverage.missingBars.toLocaleString()}</strong></div>
+      <div><span>Adjustment</span><strong>{preview.adjustment.status}</strong></div>
+      <div><span>Quality</span><strong>{preview.quality.status}</strong></div>
+    </div>
+    <QualityReport quality={{ report: preview.quality }} />
+    <button type="button" className="primary" disabled={!preview.canPersist || Boolean(busy)} onClick={onPersist}>
+      {busy ? 'Persisting…' : persistLabel}
+    </button>
+    {!preview.canPersist && <p className="dataset-rejection-note">Invalid data cannot be persisted. Correct the source file or request, then preview again.</p>}
+  </section>
+}
+
+function IngestionForm({ capabilities, onPersisted }) {
+  const providers = capabilities?.providers || []
+  const [form, setForm] = useState({
+    providerId: 'csv-import', name: '', symbol: 'TEST', timeframe: '1d',
+    startDate: '2025-01-06', endDate: '2025-01-10', adjustmentStatus: 'raw',
+    csvText: '', fileName: ''
+  })
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState(null)
+  const provider = providers.find(item => item.id === form.providerId)
+
+  const updateProvider = providerId => {
+    const next = providers.find(item => item.id === providerId)
+    setForm(previous => ({
+      ...previous,
+      providerId,
+      timeframe: next?.timeframes?.[0] || '1d',
+      adjustmentStatus: next?.adjustmentStatuses?.[0] || 'raw',
+      symbol: next?.availableSymbols?.[0] || previous.symbol,
+      csvText: '', fileName: ''
+    }))
+    setPreview(null)
+  }
+
+  const readFile = async file => {
+    if (!file) return
+    try {
+      const csvText = await file.text()
+      setForm(previous => ({ ...previous, csvText, fileName: file.name }))
+      setPreview(null)
+    } catch (fileError) { setError(fileError.message) }
+  }
+
+  const buildInput = () => ({
+    symbol: form.symbol,
+    timeframe: form.timeframe,
+    startDate: form.startDate,
+    endDate: form.endDate,
+    adjustmentStatus: form.adjustmentStatus,
+    timezone: 'America/New_York',
+    session: 'us-equities-core',
+    ...(form.providerId === 'csv-import' ? { csvText: form.csvText } : {})
+  })
+
+  const validate = async () => {
+    setBusy('preview')
+    setError(null)
+    try { setPreview(await previewDataset(form.providerId, buildInput())) }
+    catch (requestError) { setError(requestError.message) }
+    finally { setBusy('') }
+  }
+
+  const persist = async () => {
+    setBusy('persist')
+    setError(null)
+    try {
+      const dataset = await importDatasetPreview(preview.id, form.name || null)
+      await onPersisted(dataset)
+      setPreview(null)
+    } catch (requestError) { setError(requestError.message) }
+    finally { setBusy('') }
+  }
+
+  return <section className="dataset-ingestion card">
+    <div className="section-heading-inline"><div><p className="card-title">Import or ingest</p><h2>Preview before persistence</h2><p>Every request runs through the same provider, calendar, and quality services used by the API and CLI.</p></div></div>
+    {error && <div className="error-message">{error}</div>}
+    <div className="dataset-form-grid">
+      <label><span>Source adapter</span><select value={form.providerId} onChange={event => updateProvider(event.target.value)}>{providers.map(item => <option key={item.id} value={item.id} disabled={!item.configured}>{item.label}{item.kind === 'demo' ? ' — SYNTHETIC' : ''}{!item.configured ? ' — not configured' : ''}</option>)}</select></label>
+      <label><span>Dataset name</span><input value={form.name} placeholder="Optional descriptive name" onChange={event => setForm(previous => ({ ...previous, name: event.target.value }))} /></label>
+      <label><span>Symbol</span>{provider?.availableSymbols ? <select value={form.symbol} onChange={event => setForm(previous => ({ ...previous, symbol: event.target.value }))}>{provider.availableSymbols.map(symbol => <option key={symbol}>{symbol}</option>)}</select> : <input value={form.symbol} onChange={event => setForm(previous => ({ ...previous, symbol: event.target.value.toUpperCase() }))} />}</label>
+      <label><span>Timeframe</span><select value={form.timeframe} onChange={event => { setForm(previous => ({ ...previous, timeframe: event.target.value })); setPreview(null) }}>{provider?.timeframes?.map(item => <option key={item}>{item}</option>)}</select></label>
+      <label><span>Requested start</span><input type="date" value={form.startDate} onChange={event => { setForm(previous => ({ ...previous, startDate: event.target.value })); setPreview(null) }} /></label>
+      <label><span>Requested end</span><input type="date" value={form.endDate} onChange={event => { setForm(previous => ({ ...previous, endDate: event.target.value })); setPreview(null) }} /></label>
+      <label><span>Adjustment declaration</span><select value={form.adjustmentStatus} onChange={event => { setForm(previous => ({ ...previous, adjustmentStatus: event.target.value })); setPreview(null) }}>{provider?.adjustmentStatuses?.map(item => <option key={item}>{item}</option>)}</select></label>
+      {form.providerId === 'csv-import' && <label className="dataset-file-field"><span>CSV file · max 5 MiB</span><input type="file" accept=".csv,text/csv" onChange={event => readFile(event.target.files?.[0])} /><small>{form.fileName || 'Daily: date; minute: ISO timestamp with Z or UTC offset.'}</small></label>}
+    </div>
+    {provider?.kind === 'demo' && <div className="dataset-demo-wall">SYNTHETIC DEMO DATA — NOT REAL PRICES</div>}
+    {provider && !provider.configured && <div className="inline-notice">{provider.label} requires {provider.environmentVariable}. Credentials are never returned, persisted, or logged.</div>}
+    <button type="button" onClick={validate} disabled={Boolean(busy) || !provider?.configured || (form.providerId === 'csv-import' && !form.csvText)}>{busy === 'preview' ? 'Validating…' : 'Preview and validate'}</button>
+    <PreviewCard preview={preview} onPersist={persist} busy={busy === 'persist'} />
+  </section>
+}
+
+function RefreshForm({ dataset, onRefreshed }) {
+  const [form, setForm] = useState({ startDate: dataset.requestedRange.startDate, endDate: dataset.requestedRange.endDate, adjustmentStatus: dataset.adjustmentStatus, csvText: '', fileName: '' })
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState(null)
+
+  useEffect(() => {
+    setForm({ startDate: dataset.requestedRange.startDate, endDate: dataset.requestedRange.endDate, adjustmentStatus: dataset.adjustmentStatus, csvText: '', fileName: '' })
+    setPreview(null)
+  }, [dataset.id, dataset.requestedRange.startDate, dataset.requestedRange.endDate, dataset.adjustmentStatus])
+
+  const validate = async () => {
+    setBusy('preview')
+    setError(null)
+    try { setPreview(await previewDatasetRefresh(dataset.id, {
+      startDate: form.startDate, endDate: form.endDate, adjustmentStatus: form.adjustmentStatus,
+      ...(dataset.provider.kind === 'csv' ? { csvText: form.csvText } : {})
+    })) } catch (requestError) { setError(requestError.message) } finally { setBusy('') }
+  }
+  const persist = async () => {
+    setBusy('persist')
+    setError(null)
+    try { await onRefreshed(await persistDatasetRefresh(dataset.id, preview.id, dataset.name)); setPreview(null) }
+    catch (requestError) { setError(requestError.message) } finally { setBusy('') }
+  }
+
+  return <details className="dataset-refresh-panel">
+    <summary>Preview a provider/source refresh</summary>
+    <p>A successful refresh creates a new immutable revision and snapshot; prior bars and hashes remain stored.</p>
+    {error && <div className="error-message">{error}</div>}
+    <div className="dataset-form-grid">
+      <label><span>Requested start</span><input type="date" value={form.startDate} onChange={event => setForm(previous => ({ ...previous, startDate: event.target.value }))} /></label>
+      <label><span>Requested end</span><input type="date" value={form.endDate} onChange={event => setForm(previous => ({ ...previous, endDate: event.target.value }))} /></label>
+      <label><span>Adjustment</span><input value={form.adjustmentStatus} readOnly /></label>
+      {dataset.provider.kind === 'csv' && <label className="dataset-file-field"><span>Replacement CSV source</span><input type="file" accept=".csv,text/csv" onChange={async event => { const file = event.target.files?.[0]; if (file) { const csvText = await file.text(); setForm(previous => ({ ...previous, csvText, fileName: file.name })) } }} /><small>{form.fileName || 'Required for CSV refresh.'}</small></label>}
+    </div>
+    <button type="button" disabled={Boolean(busy) || (dataset.provider.kind === 'csv' && !form.csvText)} onClick={validate}>{busy === 'preview' ? 'Validating…' : 'Preview refresh'}</button>
+    <PreviewCard preview={preview} onPersist={persist} busy={busy === 'persist'} persistLabel="Persist new immutable revision" />
+  </details>
+}
+
+function DatasetDetail({ datasetId, navigate, onChanged }) {
+  const [dataset, setDataset] = useState(null)
+  const [quality, setQuality] = useState(null)
+  const [snapshots, setSnapshots] = useState([])
+  const [verification, setVerification] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState(null)
+
+  const load = useCallback(async () => {
+    try {
+      const [nextDataset, nextQuality, nextSnapshots] = await Promise.all([
+        getDataset(datasetId, { revisions: true }), getDatasetQuality(datasetId), listDatasetSnapshots(datasetId)
+      ])
+      setDataset(nextDataset); setQuality(nextQuality); setSnapshots(nextSnapshots); setError(null)
+    } catch (requestError) { setError(requestError.message) }
+  }, [datasetId])
+  useEffect(() => { load() }, [load])
+
+  const createSnapshot = async () => {
+    setBusy('snapshot')
+    try { await createDatasetSnapshot(datasetId); await load(); await onChanged() }
+    catch (requestError) { setError(requestError.message) } finally { setBusy('') }
+  }
+  const verify = async snapshotId => {
+    setBusy(snapshotId)
+    try { setVerification(await verifyDatasetSnapshot(datasetId, snapshotId)); setError(null) }
+    catch (requestError) { setError(requestError.message) } finally { setBusy('') }
+  }
+  const refreshed = async next => { await load(); await onChanged(); setDataset(next) }
+
+  if (error && !dataset) return <div className="error-message">{error}</div>
+  if (!dataset) return <div className="card workbench-loading">Loading dataset evidence…</div>
+  return <div className="dataset-detail-stack">
+    <button type="button" className="back-link" onClick={() => navigate({ page: 'datasets' })}>← All datasets</button>
+    {error && <div className="error-message">{error}</div>}
+    <section className={`dataset-detail-hero card ${dataset.provider.kind === 'demo' ? 'dataset-detail-demo' : ''}`}>
+      <div><SourceBadge kind={dataset.provider.kind} /><h2>{dataset.name}</h2><p>{dataset.provider.label} · adapter v{dataset.provider.adapterVersion}</p></div>
+      <div className="dataset-hero-market"><strong>{dataset.symbol}</strong><span>{dataset.timeframe}</span></div>
+      {dataset.provider.kind === 'demo' && <div className="dataset-demo-wall">SYNTHETIC DEMO DATA — DO NOT INTERPRET AS REAL MARKET HISTORY</div>}
+      <DatasetIdentity dataset={dataset} />
+      <div className="dataset-hash-block"><span>Provider-specific dataset identity</span><code>{dataset.datasetIdentity}</code><span>Immutable current snapshot</span><code>{dataset.currentSnapshot.id}</code><code>{dataset.currentSnapshot.hash}</code></div>
+    </section>
+
+    <QualityReport quality={quality} />
+
+    <section className="dataset-snapshots card">
+      <div className="section-heading-inline"><div><p className="card-title">Immutable history</p><h2>Revisions and snapshots</h2></div><button type="button" onClick={createSnapshot} disabled={Boolean(busy)}>{busy === 'snapshot' ? 'Creating…' : 'Create snapshot from current revision'}</button></div>
+      <div className="dataset-snapshot-list">{snapshots.map(item => <article key={item.id}>
+        <div><strong>Revision {item.revision}</strong><span>{dateTime(item.retrievedAt)}</span></div>
+        <code>{item.snapshot.id}</code><code>{item.snapshot.hash}</code>
+        <span>{item.availableRange.barCount.toLocaleString()} bars · quality {item.quality.status}</span>
+        <button type="button" disabled={Boolean(busy)} onClick={() => verify(item.snapshot.id)}>{busy === item.snapshot.id ? 'Verifying…' : 'Verify against current revision'}</button>
+      </article>)}</div>
+      {verification && <div className={`dataset-verification ${verification.matches ? 'matches' : 'changed'}`}>
+        <strong>{verification.matches ? 'Snapshot matches the current revision exactly.' : 'Source/revision mutation detected; the stored snapshot is unchanged.'}</strong>
+        <pre>{JSON.stringify({ matches: verification.matches, counts: verification.counts, comparedWithSameRevision: verification.comparedWithSameRevision }, null, 2)}</pre>
+      </div>}
+    </section>
+
+    <section className="card dataset-provenance"><h2>Provenance and retrieval record</h2><dl><div><dt>Requested range</dt><dd>{dataset.requestedRange.startDate} → {dataset.requestedRange.endDate}</dd></div><div><dt>Available range</dt><dd>{dataset.availableRange.firstTimestamp} → {dataset.availableRange.lastTimestamp}</dd></div><div><dt>Timezone/session</dt><dd>{dataset.timezone} · {dataset.session}</dd></div><div><dt>Adjustment</dt><dd>{dataset.adjustmentStatus}</dd></div><div><dt>Raw payload hash</dt><dd><code>{dataset.rawPayloadHash}</code></dd></div></dl><details><summary>Provider metadata</summary><pre>{JSON.stringify(dataset.providerMetadata, null, 2)}</pre></details></section>
+    <RefreshForm dataset={dataset} onRefreshed={refreshed} />
+  </div>
+}
+
+function DatasetWorkbench({ datasetId, navigate }) {
+  const [datasets, setDatasets] = useState([])
+  const [capabilities, setCapabilities] = useState(null)
+  const [error, setError] = useState(null)
+  const refresh = useCallback(async () => {
+    try {
+      const [items, manifest] = await Promise.all([listDatasets(), getMarketDataProviderCapabilities()])
+      setDatasets(items); setCapabilities(manifest); setError(null)
+      return items
+    } catch (requestError) { setError(requestError.message); return [] }
+  }, [])
+  useEffect(() => { refresh() }, [refresh])
+  const counts = useMemo(() => datasets.reduce((result, item) => ({ ...result, [item.provider.kind]: (result[item.provider.kind] || 0) + 1 }), {}), [datasets])
+  if (datasetId) return <DatasetDetail datasetId={datasetId} navigate={navigate} onChanged={refresh} />
+
+  return <div className="dataset-workbench-stack">
+    <section className="dataset-trust-banner">
+      <div><p className="card-title">Market Data Foundation v4</p><h2>Know exactly which bars your research used.</h2><p>Preview quality before persistence, preserve every immutable revision, and choose a concrete snapshot for every backtest or experiment.</p></div>
+      <div className="dataset-source-legend"><SourceBadge kind="demo" /><span>{counts.demo || 0}</span><SourceBadge kind="csv" /><span>{counts.csv || 0}</span><SourceBadge kind="real-provider" /><span>{counts['real-provider'] || 0}</span></div>
+    </section>
+    <div className="dataset-demo-wall">DEMO MEANS SYNTHETIC. ONLY CSV IMPORT OR A CONFIGURED REAL PROVIDER REPRESENTS EXTERNAL HISTORY.</div>
+    {error && <div className="error-message">{error}</div>}
+    <section className="dataset-catalog card">
+      <div className="section-heading-inline"><div><p className="card-title">Persisted catalog</p><h2>Datasets and current immutable snapshots</h2></div><span className="count-badge">{datasets.length}</span></div>
+      <div className="dataset-card-grid">{datasets.map(dataset => <button type="button" key={dataset.id} onClick={() => navigate({ page: 'datasets', datasetId: dataset.id })}><DatasetIdentity dataset={dataset} /></button>)}</div>
+      {!datasets.length && <div className="empty-card-state"><p>No datasets yet</p><span>Preview a source below; invalid previews are never persisted.</span></div>}
+    </section>
+    <IngestionForm capabilities={capabilities} onPersisted={async dataset => { await refresh(); navigate({ page: 'datasets', datasetId: dataset.id }) }} />
+    <section className="dataset-provider-manifest card"><p className="card-title">Provider capabilities</p><h2>Available adapters</h2><div>{capabilities?.providers.map(provider => <article key={provider.id}><SourceBadge kind={provider.kind} /><strong>{provider.label}</strong><span>{provider.timeframes.join(', ')} · {provider.adjustmentStatuses.join(', ')}</span><span>{provider.configured ? 'Ready' : `Optional · configure ${provider.environmentVariable}`}</span></article>)}</div><details><summary>Versioned capability manifest</summary><pre>{JSON.stringify(capabilities, null, 2)}</pre></details></section>
+  </div>
+}
+
+export { DatasetIdentity, SourceBadge }
+export default DatasetWorkbench

@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   getStrategyVersion,
+  listDatasets,
   listStrategies,
   runSavedStrategy,
   saveStrategySource,
   validateStrategySource
 } from '../services/api'
-import { localDateOffset } from '../utils/localDate'
 import { parameterDefaults, resetParametersForSchema } from '../utils/strategyParameters'
+import { DatasetIdentity } from './DatasetWorkbench'
 
 function parseMetadata(source) {
   const read = key => {
@@ -46,12 +47,9 @@ function StrategyEditor({ navigate }) {
   const [saved, setSaved] = useState(null)
   const [savedSource, setSavedSource] = useState('')
   const [parameters, setParameters] = useState({})
-  const [runForm, setRunForm] = useState({
-    symbol: 'AAPL',
-    startDate: localDateOffset(-1),
-    endDate: localDateOffset(0),
-    startingCash: '10000'
-  })
+  const [datasets, setDatasets] = useState([])
+  const [datasetId, setDatasetId] = useState('')
+  const [runForm, setRunForm] = useState({ startingCash: '10000' })
   const [busy, setBusy] = useState('')
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
@@ -98,6 +96,14 @@ function StrategyEditor({ navigate }) {
       })
       .catch(requestError => setError(requestError.message))
   }, [loadList, loadVersion])
+
+  useEffect(() => {
+    listDatasets().then(items => {
+      setDatasets(items)
+      const preferred = items.find(item => item.provider.kind !== 'demo') || items[0]
+      setDatasetId(previous => previous || preferred?.id || '')
+    }).catch(requestError => setError(requestError.message))
+  }, [])
 
   const isExactSavedSource = Boolean(saved && source === savedSource)
   const schema = compilation?.ok
@@ -179,6 +185,10 @@ function StrategyEditor({ navigate }) {
       setError('Validate and save this exact source version before running it.')
       return
     }
+    if (!selectedDataset?.currentSnapshot?.id) {
+      setError('Choose a persisted dataset snapshot before running this strategy.')
+      return
+    }
     setBusy('running')
     setError(null)
     try {
@@ -188,10 +198,7 @@ function StrategyEditor({ navigate }) {
         return [name, Number(value)]
       }))
       const result = await runSavedStrategy(saved.id, saved.version, {
-        symbol: runForm.symbol,
-        startDate: runForm.startDate,
-        endDate: runForm.endDate,
-        timeframe: '1d',
+        marketDataSnapshotId: selectedDataset.currentSnapshot.id,
         startingCash: Number(runForm.startingCash),
         parameters: normalizedParameters
       })
@@ -204,6 +211,7 @@ function StrategyEditor({ navigate }) {
   }
 
   const parameterEntries = useMemo(() => Object.entries(schema?.properties || {}), [schema])
+  const selectedDataset = useMemo(() => datasets.find(item => item.id === datasetId) || null, [datasets, datasetId])
 
   return (
     <div className="strategy-workspace-grid">
@@ -269,7 +277,7 @@ function StrategyEditor({ navigate }) {
         <div className="strategy-actions">
           <button type="button" onClick={validate} disabled={Boolean(busy)}>Validate / Compile</button>
           <button type="button" onClick={save} disabled={Boolean(busy) || !source}>Save version</button>
-          <button type="button" className="primary" onClick={run} disabled={Boolean(busy) || !isExactSavedSource}>Run backtest</button>
+          <button type="button" className="primary" onClick={run} disabled={Boolean(busy) || !isExactSavedSource || !selectedDataset?.currentSnapshot?.id}>Run with selected snapshot</button>
         </div>
 
         {busy && <div className="inline-notice" aria-live="polite">{busy}…</div>}
@@ -329,13 +337,14 @@ function StrategyEditor({ navigate }) {
         )}
 
         <section className="run-settings" aria-labelledby="run-settings-title">
-          <h3 id="run-settings-title">Backtest settings</h3>
+          <h3 id="run-settings-title">Backtest dataset and cash</h3>
+          <p className="workbench-help">The selected immutable snapshot fixes the symbol, timeframe, date range, bars, provenance, and hash.</p>
           <div>
-            <label><span>Symbol</span><input value={runForm.symbol} onChange={event => setRunForm(previous => ({ ...previous, symbol: event.target.value }))} /></label>
-            <label><span>From</span><input type="date" value={runForm.startDate} onChange={event => setRunForm(previous => ({ ...previous, startDate: event.target.value }))} /></label>
-            <label><span>To</span><input type="date" value={runForm.endDate} onChange={event => setRunForm(previous => ({ ...previous, endDate: event.target.value }))} /></label>
+            <label className="run-dataset-select"><span>Immutable dataset snapshot</span><select value={datasetId} onChange={event => setDatasetId(event.target.value)}><option value="">Choose a dataset</option>{datasets.map(item => <option key={item.id} value={item.id}>{item.provider.kind === 'demo' ? '[SYNTHETIC DEMO]' : item.provider.kind === 'csv' ? '[CSV IMPORT]' : '[REAL PROVIDER]'} {item.name} · {item.symbol} {item.timeframe}</option>)}</select></label>
             <label><span>Starting cash</span><input type="number" min="100" value={runForm.startingCash} onChange={event => setRunForm(previous => ({ ...previous, startingCash: event.target.value }))} /></label>
           </div>
+          {selectedDataset ? <DatasetIdentity dataset={selectedDataset} /> : <div className="inline-notice">No dataset selected. Create or import one in Datasets.</div>}
+          <button type="button" className="dataset-manage-link" onClick={() => navigate({ page: 'datasets', ...(selectedDataset ? { datasetId: selectedDataset.id } : {}) })}>Open dataset evidence</button>
         </section>
       </section>
     </div>

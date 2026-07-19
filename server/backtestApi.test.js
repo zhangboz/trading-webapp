@@ -12,12 +12,22 @@ let server;
 let closeDatabase;
 let initialize;
 let temporaryDirectory;
+let aaplSnapshotId;
+let msftSnapshotId;
 
 test.before(async () => {
   temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trading-backtest-api-'));
   process.env.TRADING_DB_PATH = path.join(temporaryDirectory, 'test.db');
-  ({ app: api, closeDatabase, initDB: initialize } = require('./index'));
+  let getBacktestService;
+  ({ app: api, closeDatabase, initDB: initialize, getBacktestService } = require('./index'));
   await initialize({ silent: true });
+  const backtests = getBacktestService();
+  aaplSnapshotId = backtests.resolveMarketDataSnapshot({
+    symbol: 'AAPL', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31', startingCash: 10000
+  }).id;
+  msftSnapshotId = backtests.resolveMarketDataSnapshot({
+    symbol: 'MSFT', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31', startingCash: 10000
+  }).id;
   await new Promise((resolve, reject) => {
     server = api.listen(0, '127.0.0.1', resolve);
     server.once('error', reject);
@@ -140,8 +150,7 @@ test('all three required examples run through the saved-version application serv
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        symbol: 'AAPL', startDate: '2025-01-01', endDate: '2025-12-31',
-        timeframe: '1d', startingCash: 10000, parameters: {}
+        marketDataSnapshotId: aaplSnapshotId, startingCash: 10000, parameters: {}
       })
     });
     const payload = await response.json();
@@ -154,8 +163,8 @@ test('all three required examples run through the saved-version application serv
 
 test('identical saved inputs are deterministic and a run reproduces from its source snapshot', async () => {
   const body = JSON.stringify({
-    symbol: 'MSFT', startDate: '2025-01-01', endDate: '2025-12-31',
-    timeframe: '1d', startingCash: 15000, parameters: { fastPeriod: 12, slowPeriod: 40 }
+    marketDataSnapshotId: msftSnapshotId,
+    startingCash: 15000, parameters: { fastPeriod: 12, slowPeriod: 40 }
   });
   const create = async () => {
     const response = await fetch(url('/api/strategies/sma-crossover/versions/1/backtests'), {

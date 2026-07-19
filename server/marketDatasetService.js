@@ -343,6 +343,23 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
     return persistPreview(preview.id, { name: 'AAPL deterministic demo · not real market data' });
   }
 
+  async function previewRefresh(id, input = {}) {
+    const current = getDataset(id);
+    const preview = await previewDataset(current.provider.id, {
+      ...input,
+      symbol: current.symbol,
+      timeframe: current.timeframe,
+      timezone: current.timezone,
+      session: current.session,
+      adjustmentStatus: input.adjustmentStatus || current.adjustmentStatus
+    });
+    return { preview, refreshOf: current.id };
+  }
+
+  function refreshDataset(id, previewId, { name = null } = {}) {
+    return persistPreview(previewId, { datasetId: id, name });
+  }
+
   return {
     capabilities: () => providerRegistry.capabilities(),
     createSnapshot,
@@ -355,6 +372,8 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
     listSnapshots,
     persistPreview,
     previewDataset,
+    previewRefresh,
+    refreshDataset,
     verifySnapshot
   };
 }
