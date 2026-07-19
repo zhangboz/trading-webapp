@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getBacktest, listBacktests, reproduceBacktest } from '../services/api'
+import { reproductionRelationship, shortRunId } from '../utils/runIdentity'
 
 function percent(value) {
   return value == null ? 'n/a' : `${(Number(value) * 100).toFixed(2)}%`
@@ -7,6 +8,11 @@ function percent(value) {
 
 function money(value) {
   return value == null ? 'n/a' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(value)
+}
+
+function timestamp(value) {
+  if (!value) return 'unknown time'
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(value))
 }
 
 function Sparkline({ values, color, label, invert = false }) {
@@ -49,7 +55,9 @@ function RunHistory({ runs, navigate, loading }) {
             <strong>{run.strategy.name || run.strategy.id} · v{run.strategy.version}</strong>
             <span>{run.symbol} · {run.dateRange.start} to {run.dateRange.end}</span>
             <span>{run.metrics ? `${percent(run.metrics.totalReturn)} return · ${run.metrics.fillCount ?? run.metrics.tradeCount} fills` : run.failure?.message}</span>
-            <code>{run.strategy.contentHash?.slice(0, 12) || 'legacy run'}</code>
+            <span>{timestamp(run.timestamps?.createdAt)} · run {shortRunId(run.id)}</span>
+            <code>source {run.strategy.contentHash?.slice(0, 12) || 'legacy'}</code>
+            {reproductionRelationship(run) && <span>{reproductionRelationship(run)}</span>}
           </button>
         ))}
       </div>

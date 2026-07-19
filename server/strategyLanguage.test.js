@@ -3,7 +3,26 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EXAMPLES } = require('./strategyExamples');
-const { LIMITS, compileStrategy } = require('./strategyLanguage');
+const { BUILTIN_SIGNATURES, LIMITS, compileStrategy } = require('./strategyLanguage');
+
+const EXPECTED_EXAMPLE_HASHES = Object.freeze({
+  'sma-crossover': {
+    source: '8fb18aa8fa4b5050745d0bd47e0d13438873fe24f6e699e83e705f95832e33ce',
+    ast: '6fe06b0841e6f0f99f4cb63a355ea28c75a01e6bf3f130e866641c1617c3db60'
+  },
+  'rsi-mean-reversion': {
+    source: 'da3be8780803bd643b63002798167fa9432e3b22111830a91234b2920817112d',
+    ast: '724885600ca89b628bb0069ecb4acbece2bf9468219d93a8340ecfb8601ee2bb'
+  },
+  'price-channel-breakout': {
+    source: '3be47dbf53c9dcbace6c6aaa2585292a99c0d059465c3452d9ef50c971b76d61',
+    ast: '8afca350a660955fcc96201ac8038bb1be0c96b1e451a540ea7c18a8f4813beb'
+  },
+  'buy-and-hold': {
+    source: 'bd1dd1dde54ad7a3ff8f6ef1287f29a03d7b489c4a34863e8c5f92233b715041',
+    ast: 'c189321fd679b38302652a03d23003bb2fff137d6bcc5e62c0b75b3a9d02d58c'
+  }
+});
 
 function baseSource(replacement = '') {
   return `strategy test-strategy version 1
@@ -26,9 +45,49 @@ test('all editable example strategies compile into deterministic canonical ASTs 
     assert.equal(first.languageVersion, 1);
     assert.equal(first.sourceHash, second.sourceHash);
     assert.equal(first.astHash, second.astHash);
+    assert.equal(first.sourceHash, EXPECTED_EXAMPLE_HASHES[example.id].source);
+    assert.equal(first.astHash, EXPECTED_EXAMPLE_HASHES[example.id].ast);
     assert.equal(first.canonicalJson, second.canonicalJson);
     assert.equal(first.compiled.id, example.id);
     assert.equal(first.compiled.contract, 'StrategyProgram');
+  }
+});
+
+test('every built-in rejects missing and excessive arguments with stable located diagnostics', () => {
+  for (const [name, signature] of Object.entries(BUILTIN_SIGNATURES)) {
+    const calls = [
+      `${name}()`,
+      `${name}(${Array.from({ length: signature.arguments.length + 1 }, () => 'close').join(', ')})`
+    ];
+    for (const call of calls) {
+      let result;
+      assert.doesNotThrow(() => { result = compileStrategy(baseSource(`indicator baseline = ${call}`)); }, call);
+      assert.equal(result.ok, false, call);
+      const item = result.diagnostics.find(entry => entry.code === 'DSL_INVALID_ARGUMENT_COUNT');
+      assert.ok(item, `${call}: ${JSON.stringify(result.diagnostics)}`);
+      assert.equal(item.line, 5);
+      assert.ok(item.column > 1);
+    }
+  }
+});
+
+test('every built-in handles incorrectly typed and unsafe arguments without throwing', () => {
+  const typedCalls = {
+    atr: 'atr(true)',
+    lag: 'lag(true, true)',
+    ref: 'ref(true, true)',
+    cross_above: 'cross_above(true, false)',
+    cross_below: 'cross_below(true, false)',
+    percent_equity: 'percent_equity(true)',
+    abs: 'abs(true)'
+  };
+  for (const name of Object.keys(BUILTIN_SIGNATURES)) {
+    const call = typedCalls[name] || `${name}(true, true)`;
+    let result;
+    assert.doesNotThrow(() => { result = compileStrategy(baseSource(`indicator baseline = ${call}`)); }, call);
+    assert.equal(result.ok, false, call);
+    assert.equal(result.diagnostics.some(entry => ['DSL_TYPE_MISMATCH', 'DSL_INVALID_WINDOW', 'DSL_UNBOUNDED_WINDOW', 'DSL_INVALID_LAG_OFFSET'].includes(entry.code)), true, call);
+    assert.equal(result.diagnostics.every(entry => entry.line >= 1 && entry.column >= 1), true, call);
   }
 });
 

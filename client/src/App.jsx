@@ -24,6 +24,8 @@ function parseRoute() {
   if (path === 'strategies') return { page: 'strategies' }
   if (path === 'runs') return { page: 'runs' }
   if (path.startsWith('runs/')) return { page: 'runs', runId: decodeURIComponent(path.slice(5)) }
+  if (path === 'experiments') return { page: 'experiments' }
+  if (path.startsWith('experiments/')) return { page: 'experiments', experimentId: decodeURIComponent(path.slice(12)) }
   return { page: 'trade' }
 }
 
@@ -31,6 +33,8 @@ function routeHash(route) {
   if (route.page === 'strategies') return '#/strategies'
   if (route.page === 'runs' && route.runId) return `#/runs/${encodeURIComponent(route.runId)}`
   if (route.page === 'runs') return '#/runs'
+  if (route.page === 'experiments' && route.experimentId) return `#/experiments/${encodeURIComponent(route.experimentId)}`
+  if (route.page === 'experiments') return '#/experiments'
   return '#/'
 }
 

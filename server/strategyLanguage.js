@@ -25,6 +25,25 @@ const MARKET_FIELDS = Object.freeze({
   in_position: 'boolean'
 });
 
+const BUILTIN_SIGNATURES = Object.freeze({
+  sma: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  ema: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  rsi: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  atr: Object.freeze({ arguments: Object.freeze([{ name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'window - 1' }),
+  roc: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window' }),
+  pct_return: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window' }),
+  rolling_min: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  rolling_max: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  rolling_mean: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  rolling_std: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'window', type: 'bounded_integer' }]), returnType: 'number', lookback: 'series + window - 1' }),
+  lag: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'offset', type: 'nonnegative_integer_literal' }]), returnType: 'number', lookback: 'series + offset' }),
+  ref: Object.freeze({ arguments: Object.freeze([{ name: 'series', type: 'number' }, { name: 'offset', type: 'nonnegative_integer_literal' }]), returnType: 'number', lookback: 'series + offset' }),
+  cross_above: Object.freeze({ arguments: Object.freeze([{ name: 'left', type: 'number' }, { name: 'right', type: 'number' }]), returnType: 'boolean', lookback: 'max(left, right) + 1' }),
+  cross_below: Object.freeze({ arguments: Object.freeze([{ name: 'left', type: 'number' }, { name: 'right', type: 'number' }]), returnType: 'boolean', lookback: 'max(left, right) + 1' }),
+  percent_equity: Object.freeze({ arguments: Object.freeze([{ name: 'fraction', type: 'number' }]), returnType: 'sizing', lookback: 'argument' }),
+  abs: Object.freeze({ arguments: Object.freeze([{ name: 'value', type: 'number' }]), returnType: 'number', lookback: 'argument' })
+});
+
 const RISK_RULES = new Set(['stop_loss_pct', 'take_profit_pct', 'max_holding_bars']);
 
 class StrategyCompileError extends Error {
@@ -403,6 +422,7 @@ function typeName(parameter) {
 }
 
 function validateWindowArgument(node, parameters, diagnostics, functionName) {
+  if (!node) return;
   const literal = literalNumber(node);
   if (literal != null) {
     if (!Number.isInteger(literal) || literal < 1 || literal > LIMITS.maxWindow) {
@@ -462,39 +482,29 @@ function inferExpression(node, context, diagnostics) {
     return 'number';
   }
   if (node.kind === 'call') {
-    const signatures = {
-      sma: [2, 'number'],
-      ema: [2, 'number'],
-      rsi: [2, 'number'],
-      atr: [1, 'number'],
-      roc: [2, 'number'],
-      pct_return: [2, 'number'],
-      rolling_min: [2, 'number'],
-      rolling_max: [2, 'number'],
-      rolling_mean: [2, 'number'],
-      rolling_std: [2, 'number'],
-      lag: [2, 'number'],
-      ref: [2, 'number'],
-      cross_above: [2, 'boolean'],
-      cross_below: [2, 'boolean'],
-      percent_equity: [1, 'sizing'],
-      abs: [1, 'number']
-    };
-    const signature = signatures[node.name];
+    const signature = BUILTIN_SIGNATURES[node.name];
     if (!signature) {
       diagnostics.push(diagnostic('DSL_UNKNOWN_FUNCTION', node.loc.line, node.loc.column, `Unknown built-in function "${node.name}".`));
       node.args.forEach(arg => inferExpression(arg, context, diagnostics));
       return 'unknown';
     }
-    if (node.args.length !== signature[0]) {
-      diagnostics.push(diagnostic('DSL_INVALID_ARGUMENT_COUNT', node.loc.line, node.loc.column, `${node.name} expects ${signature[0]} argument(s), received ${node.args.length}.`));
+    const expectedCount = signature.arguments.length;
+    if (node.args.length !== expectedCount) {
+      diagnostics.push(diagnostic('DSL_INVALID_ARGUMENT_COUNT', node.loc.line, node.loc.column, `${node.name} expects ${expectedCount} argument(s), received ${node.args.length}.`));
     }
     const types = node.args.map(arg => inferExpression(arg, context, diagnostics));
-    if (node.name === 'atr') validateWindowArgument(node.args[0], context.parameters, diagnostics, node.name);
+    if (node.args.length !== expectedCount) return signature.returnType;
+    if (node.name === 'atr') {
+      if (types[0] !== 'number' && types[0] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.args[0].loc.line, node.args[0].loc.column, 'atr window must be numeric.'));
+      validateWindowArgument(node.args[0], context.parameters, diagnostics, node.name);
+    }
     else if (['sma', 'ema', 'rsi', 'roc', 'pct_return', 'rolling_min', 'rolling_max', 'rolling_mean', 'rolling_std'].includes(node.name)) {
-      if (types[0] !== 'number' && types[0] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.args[0]?.loc.line, node.args[0]?.loc.column, `${node.name} first argument must be numeric.`));
+      if (types[0] !== 'number' && types[0] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.args[0].loc.line, node.args[0].loc.column, `${node.name} first argument must be numeric.`));
+      if (types[1] !== 'number' && types[1] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.args[1].loc.line, node.args[1].loc.column, `${node.name} window must be numeric.`));
       validateWindowArgument(node.args[1], context.parameters, diagnostics, node.name);
     } else if (['lag', 'ref'].includes(node.name)) {
+      if (types[0] !== 'number' && types[0] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.args[0].loc.line, node.args[0].loc.column, `${node.name} first argument must be numeric.`));
+      if (types[1] !== 'number' && types[1] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.args[1].loc.line, node.args[1].loc.column, `${node.name} offset must be numeric.`));
       const offset = literalNumber(node.args[1]);
       if (offset == null || !Number.isInteger(offset) || offset < 0 || offset > LIMITS.maxWindow) {
         diagnostics.push(diagnostic(
@@ -511,7 +521,7 @@ function inferExpression(node, context, diagnostics) {
     } else if (['percent_equity', 'abs'].includes(node.name)) {
       if (types[0] !== 'number' && types[0] !== 'unknown') diagnostics.push(diagnostic('DSL_TYPE_MISMATCH', node.loc.line, node.loc.column, `${node.name} requires a numeric argument.`));
     }
-    return signature[1];
+    return signature.returnType;
   }
   return 'unknown';
 }
@@ -688,6 +698,7 @@ function compileOrThrow(source) {
 }
 
 module.exports = {
+  BUILTIN_SIGNATURES,
   LANGUAGE,
   LANGUAGE_VERSION,
   LIMITS,

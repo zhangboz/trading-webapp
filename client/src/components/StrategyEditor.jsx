@@ -7,6 +7,7 @@ import {
   validateStrategySource
 } from '../services/api'
 import { localDateOffset } from '../utils/localDate'
+import { parameterDefaults, resetParametersForSchema } from '../utils/strategyParameters'
 
 function parseMetadata(source) {
   const read = key => {
@@ -34,10 +35,6 @@ function replaceDirective(source, key, value) {
 
 function replaceVersion(source, version) {
   return source.replace(/^(strategy\s+[a-z][a-z0-9-]*\s+version\s+)\d+\s*$/m, `$1${version}`)
-}
-
-function parameterDefaults(schema) {
-  return Object.fromEntries(Object.entries(schema?.properties || {}).map(([name, definition]) => [name, String(definition.default)]))
 }
 
 function StrategyEditor({ navigate }) {
@@ -139,7 +136,7 @@ function StrategyEditor({ navigate }) {
       const result = await validateStrategySource(source)
       setCompilation(result)
       if (result.ok) {
-        setParameters(previous => ({ ...parameterDefaults(result.parameterSchema), ...previous }))
+        setParameters(resetParametersForSchema(result.parameterSchema))
         setNotice('Compilation succeeded. The canonical AST is ready to save.')
       }
     } catch (requestError) {
@@ -166,7 +163,7 @@ function StrategyEditor({ navigate }) {
         parameterSchema: result.strategy.parameterSchema,
         diagnostics: []
       })
-      setParameters(previous => ({ ...parameterDefaults(result.strategy.parameterSchema), ...previous }))
+      setParameters(resetParametersForSchema(result.strategy.parameterSchema))
       setNotice(result.created ? `Saved immutable version ${result.strategy.version}.` : 'That exact version was already saved.')
       await loadList()
     } catch (requestError) {

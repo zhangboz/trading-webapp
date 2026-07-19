@@ -2382,3 +2382,287 @@ select:disabled {
   .strategy-actions button { width: 100%; }
   .result-context { grid-template-columns: 1fr; }
 }
+
+/* Research Integrity & Experiment Lab */
+.experiment-lab-stack,
+.experiment-detail-page,
+.experiment-result-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  min-width: 0;
+  width: 100%;
+}
+
+.experiment-lab-stack > *,
+.experiment-detail-page > *,
+.experiment-result-stack > * { min-width: 0; }
+
+.experiment-builder,
+.experiment-history,
+.experiment-progress-card,
+.experiment-metric-section,
+.experiment-evidence-card,
+.experiment-warning-panel,
+.experiment-result-hero,
+.experiment-cost-grid > div,
+.experiment-detail-grid details {
+  border: 1px solid var(--border-color);
+  background: linear-gradient(145deg, rgba(26, 32, 44, 0.97), rgba(17, 24, 39, 0.98));
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+}
+
+.experiment-builder { padding: 22px; }
+
+.experiment-builder-heading,
+.experiment-result-hero,
+.section-heading-inline {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.experiment-builder-heading h2,
+.experiment-result-hero h2,
+.experiment-history h2,
+.experiment-progress-card h2,
+.experiment-evidence-card h3,
+.experiment-warning-panel h3,
+.experiment-metric-section h3,
+.experiment-cost-grid h3 {
+  margin: 4px 0 6px;
+}
+
+.experiment-builder-heading p,
+.experiment-result-hero p { margin: 0; color: var(--text-muted); max-width: 760px; }
+
+.experiment-mode-switch {
+  display: flex;
+  padding: 4px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: rgba(5, 10, 20, 0.45);
+  flex-shrink: 0;
+}
+
+.experiment-mode-switch button {
+  border: 0;
+  border-radius: 9px;
+  color: var(--text-muted);
+  background: transparent;
+  padding: 9px 12px;
+  cursor: pointer;
+}
+
+.experiment-mode-switch button.active {
+  color: var(--text-primary);
+  background: rgba(88, 166, 255, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(88, 166, 255, 0.32);
+}
+
+.experiment-form-grid,
+.experiment-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.experiment-advanced-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 16px;
+  border: 1px dashed var(--border-color);
+  border-radius: 12px;
+}
+
+.experiment-form-grid label,
+.experiment-advanced-grid label,
+.experiment-grid-editor label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.experiment-form-grid input,
+.experiment-form-grid select,
+.experiment-advanced-grid input,
+.experiment-advanced-grid select,
+.experiment-grid-editor input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  padding: 10px;
+  background: rgba(5, 10, 20, 0.52);
+  color: var(--text-primary);
+}
+
+.experiment-grid-editor {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 18px 0 0;
+  padding: 16px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+}
+
+.experiment-grid-editor legend { color: var(--text-primary); padding: 0 7px; font-weight: 800; }
+.experiment-grid-editor small { color: var(--text-muted); font-weight: 500; }
+
+.experiment-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 16px;
+}
+
+.experiment-actions button,
+.danger-button {
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  padding: 10px 15px;
+  background: rgba(5, 10, 20, 0.45);
+  color: var(--text-primary);
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.experiment-actions button.primary { background: var(--accent); border-color: transparent; color: white; }
+.experiment-actions button:disabled,
+.danger-button:disabled { opacity: 0.45; cursor: not-allowed; }
+.danger-button { border-color: rgba(248, 81, 73, 0.45); color: #ff9b95; margin-top: 14px; }
+
+.experiment-preview {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 12px;
+  background: rgba(88, 166, 255, 0.08);
+  border: 1px solid rgba(88, 166, 255, 0.25);
+}
+
+.experiment-preview > div { display: grid; gap: 3px; }
+.experiment-preview span { color: var(--text-muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.experiment-preview p { grid-column: 1 / -1; margin: 4px 0 0; color: var(--text-muted); }
+
+.experiment-history { padding: 20px; }
+.experiment-history-list { display: grid; gap: 9px; margin-top: 14px; }
+.experiment-history-list button {
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1fr) minmax(240px, 1.4fr) minmax(180px, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  text-align: left;
+  padding: 13px;
+  border: 1px solid var(--border-color);
+  border-radius: 11px;
+  background: rgba(5, 10, 20, 0.35);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.experiment-history-list button:hover { border-color: rgba(88, 166, 255, 0.5); }
+.experiment-history-list span,
+.experiment-history-list code { color: var(--text-muted); font-size: 0.75rem; }
+
+.run-state-queued { color: #d2a8ff; border-color: rgba(210, 168, 255, 0.4); }
+.run-state-cancelling { color: #f2cc60; border-color: rgba(242, 204, 96, 0.4); }
+.run-state-cancelled { color: #8b949e; border-color: rgba(139, 148, 158, 0.4); }
+
+.experiment-progress-card { padding: 22px; }
+.experiment-progress-track { height: 10px; overflow: hidden; border-radius: 999px; background: rgba(255, 255, 255, 0.08); margin: 18px 0 8px; }
+.experiment-progress-track span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #58a6ff, #56d364); transition: width 250ms ease; }
+.experiment-progress-card > code { display: block; overflow-wrap: anywhere; color: var(--text-muted); }
+
+.experiment-result-hero { padding: 22px; }
+.experiment-hash { border: 1px solid var(--border-color); padding: 8px 10px; border-radius: 999px; font-family: monospace; color: #79c0ff; }
+.experiment-metric-section,
+.experiment-evidence-card,
+.experiment-warning-panel { padding: 20px; }
+.experiment-metric-section h3 { margin-top: 0; }
+.experiment-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.experiment-metrics > div { display: grid; gap: 5px; padding: 13px; border: 1px solid var(--border-color); border-radius: 10px; background: rgba(5, 10, 20, 0.32); }
+.experiment-metrics span { color: var(--text-muted); font-size: 0.72rem; }
+.experiment-metrics strong { font-size: 0.9rem; }
+
+.experiment-warning-panel article { display: grid; gap: 5px; margin-top: 10px; padding: 12px 14px; border-left: 3px solid #d29922; border-radius: 8px; background: rgba(210, 153, 34, 0.08); }
+.experiment-warning-panel article strong { color: #f2cc60; font-size: 0.78rem; }
+.experiment-warning-panel article p { margin: 0; }
+.experiment-warning-panel article code { color: var(--text-muted); font-size: 0.7rem; overflow-wrap: anywhere; }
+
+.experiment-heatmap {
+  display: grid;
+  grid-template-columns: repeat(var(--heat-columns), minmax(78px, 1fr));
+  gap: 6px;
+  margin: 14px 0;
+  overflow-x: auto;
+}
+.experiment-heatmap > div { min-height: 74px; display: grid; place-content: center; text-align: center; gap: 4px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.12); }
+.experiment-heatmap span { font-size: 0.68rem; color: rgba(255,255,255,0.72); }
+
+.experiment-cost-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.experiment-cost-grid > div { padding: 20px; }
+.experiment-cost-grid p { color: var(--text-muted); }
+.experiment-cost-grid code { overflow-wrap: anywhere; }
+.experiment-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.experiment-chart { padding: 12px; border: 1px solid var(--border-color); border-radius: 10px; background: rgba(5,10,20,0.3); }
+.experiment-chart span { color: var(--text-muted); font-size: 0.72rem; }
+.experiment-chart svg { width: 100%; height: 170px; margin-top: 6px; }
+.experiment-chart path { fill: none; stroke: #58a6ff; stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.experiment-chart-empty { padding: 30px; color: var(--text-muted); border: 1px dashed var(--border-color); border-radius: 10px; }
+
+.experiment-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.experiment-detail-grid details { padding: 14px; min-width: 0; }
+.experiment-detail-grid summary { cursor: pointer; font-weight: 800; }
+.experiment-detail-grid pre { max-height: 430px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.72rem; color: #c9d1d9; }
+.experiment-detail-grid dl { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 8px; }
+.experiment-detail-grid dt { color: var(--text-muted); }
+.experiment-detail-grid dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.evaluation-links { max-height: 320px; overflow: auto; padding-left: 20px; }
+.evaluation-links a { color: #79c0ff; }
+
+@media (max-width: 1100px) {
+  .experiment-form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .experiment-history-list button { grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr); }
+  .experiment-history-list button > :nth-child(n + 4) { grid-column: 2 / -1; }
+}
+
+@media (max-width: 760px) {
+  .experiment-builder-heading,
+  .experiment-result-hero { flex-direction: column; }
+  .experiment-mode-switch { width: 100%; }
+  .experiment-mode-switch button { flex: 1; }
+  .experiment-advanced-grid,
+  .experiment-grid-editor,
+  .experiment-metrics,
+  .experiment-preview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .experiment-cost-grid,
+  .experiment-chart-grid,
+  .experiment-detail-grid { grid-template-columns: 1fr; }
+  .experiment-history-list button { grid-template-columns: auto minmax(0, 1fr); }
+  .experiment-history-list button > :nth-child(n + 3) { grid-column: 1 / -1; }
+  .experiment-detail-grid dl { grid-template-columns: 1fr; }
+  .experiment-detail-grid dd { margin-bottom: 7px; }
+}
+
+@media (max-width: 480px) {
+  .experiment-builder { padding: 16px; }
+  .experiment-form-grid,
+  .experiment-advanced-grid,
+  .experiment-grid-editor,
+  .experiment-metrics,
+  .experiment-preview { grid-template-columns: 1fr; }
+  .experiment-actions { flex-direction: column; }
+  .experiment-actions button { width: 100%; }
+  .experiment-preview p { grid-column: 1; }
+  .experiment-heatmap { grid-template-columns: repeat(var(--heat-columns), minmax(70px, 1fr)); }
+  .experiment-result-hero,
+  .experiment-metric-section,
+  .experiment-evidence-card,
+  .experiment-warning-panel { padding: 16px; }
+}

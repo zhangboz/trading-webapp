@@ -1,0 +1,138 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+let api;
+let server;
+let closeDatabase;
+let initialize;
+let temporaryDirectory;
+
+test.before(async () => {
+  temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trading-experiment-api-'));
+  process.env.TRADING_DB_PATH = path.join(temporaryDirectory, 'test.db');
+  ({ app: api, closeDatabase, initDB: initialize } = require('./index'));
+  await initialize({ silent: true });
+  await new Promise((resolve, reject) => {
+    server = api.listen(0, '127.0.0.1', resolve);
+    server.once('error', reject);
+  });
+});
+
+test.after(async () => {
+  if (server) await new Promise(resolve => server.close(resolve));
+  closeDatabase?.();
+  fs.rmSync(temporaryDirectory, { recursive: true, force: true });
+});
+
+function url(route) {
+  return `http://127.0.0.1:${server.address().port}${route}`;
+}
+
+async function json(route, options) {
+  const response = await fetch(url(route), options);
+  return { response, payload: await response.json() };
+}
+
+async function waitFor(id) {
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    const { payload } = await json(`/api/experiments/${id}`);
+    const experiment = payload.data.experiment;
+    if (['completed', 'failed', 'cancelled'].includes(experiment.state)) return experiment;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  throw new Error(`Experiment ${id} did not finish`);
+}
+
+function input(overrides = {}) {
+  return {
+    type: 'parameter-sweep',
+    strategyId: 'sma-crossover', strategyVersion: 1,
+    symbol: 'AAPL', timeframe: '1d', startDate: '2025-01-01', endDate: '2025-12-31',
+    startingCash: 10000,
+    searchSpace: { fastPeriod: [5, 10], slowPeriod: [20, 30] },
+    objective: 'total-return',
+    executionProfiles: { selection: 'baseline', stress: 'conservative' },
+    ...overrides
+  };
+}
+
+test('capability and experiment APIs share durable services from preview through exact evaluation reproduction', async () => {
+  const capabilities = await json('/api/strategy-language/capabilities');
+  assert.equal(capabilities.response.status, 200);
+  assert.equal(capabilities.payload.data.capabilities.builtins.length, 16);
+
+  const preview = await json('/api/experiments/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input())
+  });
+  assert.equal(preview.response.status, 200);
+  assert.equal(preview.payload.data.workload.candidateCount, 4);
+  assert.equal(preview.payload.data.workload.totalEvaluations, 5);
+
+  const createdResponse = await json('/api/experiments', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input())
+  });
+  assert.equal(createdResponse.response.status, 202);
+  const created = createdResponse.payload.data.experiment;
+  const completed = await waitFor(created.id);
+  assert.equal(completed.state, 'completed');
+  assert.equal(completed.progress.completedEvaluations, 5);
+  assert.equal(completed.result.leaderboard.length, 4);
+
+  const details = await json(`/api/experiments/${created.id}?evaluations=full`);
+  assert.equal(details.payload.data.experiment.evaluations.length, 5);
+  const evaluation = await json(`/api/experiments/${created.id}/evaluations/eval_00001`);
+  assert.equal(evaluation.payload.data.evaluation.sequence, 1);
+  const reproducedEvaluation = await json(`/api/experiments/${created.id}/evaluations/eval_00001/reproduce`, { method: 'POST' });
+  assert.equal(reproducedEvaluation.response.status, 201);
+  assert.deepEqual(reproducedEvaluation.payload.data.run.metrics, evaluation.payload.data.evaluation.metrics);
+  assert.equal(reproducedEvaluation.payload.data.run.data.snapshot.hash, evaluation.payload.data.evaluation.data.rangeHash);
+
+  const report = await json(`/api/experiments/${created.id}/report`);
+  assert.equal(report.payload.data.report.contract, 'ExperimentReport');
+  assert.equal(report.payload.data.report.spec.marketData.hash, completed.spec.marketData.hash);
+  assert.match(report.payload.data.report.markdown, /Candidates: 4/);
+
+  const snapshot = await json(`/api/market-data-snapshots/${completed.spec.marketData.snapshotId}`);
+  assert.equal(snapshot.payload.data.snapshot.hash, completed.spec.marketData.hash);
+  assert.equal(Object.hasOwn(snapshot.payload.data.snapshot, 'bars'), false);
+  const verification = await json(`/api/market-data-snapshots/${completed.spec.marketData.snapshotId}/verify`, { method: 'POST' });
+  assert.equal(verification.payload.data.verification.matches, true);
+
+  const reproducedResponse = await json(`/api/experiments/${created.id}/reproduce`, { method: 'POST' });
+  assert.equal(reproducedResponse.response.status, 202);
+  const reproduced = await waitFor(reproducedResponse.payload.data.experiment.id);
+  assert.equal(reproduced.reproductionOf, created.id);
+  assert.deepEqual(reproduced.result.leaderboard, completed.result.leaderboard);
+  const comparison = await json('/api/experiments/compare', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ experimentIds: [created.id, reproduced.id] })
+  });
+  assert.equal(comparison.payload.data.comparison.experiments.length, 2);
+});
+
+test('experiment APIs return stable validation errors and support cancellation', async () => {
+  const invalid = await json('/api/experiments/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input({ searchSpace: { fastPeriod: [1], slowPeriod: [2] } }))
+  });
+  assert.equal(invalid.response.status, 400);
+  assert.equal(invalid.payload.error.code, 'INVALID_PARAMETER_GRID');
+
+  const values = Array.from({ length: 10 }, (_, index) => index + 2);
+  const slow = Array.from({ length: 10 }, (_, index) => index + 20);
+  const created = await json('/api/experiments', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input({ searchSpace: { fastPeriod: values, slowPeriod: slow } }))
+  });
+  const cancellation = await json(`/api/experiments/${created.payload.data.experiment.id}/cancel`, { method: 'POST' });
+  assert.ok(['cancelled', 'cancelling'].includes(cancellation.payload.data.experiment.state));
+  const terminal = await waitFor(created.payload.data.experiment.id);
+  assert.equal(terminal.state, 'cancelled');
+  const list = await json('/api/experiments?limit=10');
+  assert.ok(list.payload.data.experiments.some(item => item.id === terminal.id));
+});

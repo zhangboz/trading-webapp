@@ -22,8 +22,9 @@ test('backtest validation normalizes a complete SMA request', () => {
     symbol: 'AAPL',
     startDate: '2025-01-01',
     endDate: '2025-12-31',
-    timeframe: '1d',
-    startingCash: 25000
+      timeframe: '1d',
+      startingCash: 25000,
+      riskFreeRate: 0
   });
 });
 

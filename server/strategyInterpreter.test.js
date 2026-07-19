@@ -120,3 +120,62 @@ warmup = 500`)).compiled;
     error => error.apiCode === 'DSL_EXECUTION_WORK_LIMIT'
   );
 });
+
+test('all comparisons involving unavailable indicator values evaluate false', () => {
+  const market = bars([10, 11, 12, 13]);
+  for (const operator of ['>', '>=', '<', '<=', '==', '!=']) {
+    const compiled = compileOrThrow(source(`indicator unavailable = sma(close, 3)
+entry = unavailable ${operator} 0
+exit = false
+size = all_cash
+warmup = 0`)).compiled;
+    const runtime = new StrategyInterpreter({ compiled, bars: market });
+    assert.equal(runtime.evaluateNode(compiled.entry, 0), false, operator);
+  }
+});
+
+test('arithmetic involving unavailable values remains unavailable', () => {
+  const market = bars([10, 11, 12, 13]);
+  for (const operator of ['+', '-', '*', '/']) {
+    const compiled = compileOrThrow(source(`indicator unavailable = sma(close, 3)
+indicator derived = unavailable ${operator} 2
+entry = derived > 0
+exit = false
+size = all_cash
+warmup = 0`)).compiled;
+    const runtime = new StrategyInterpreter({ compiled, bars: market });
+    assert.equal(runtime.evaluateIndicator('derived', 0), null, operator);
+  }
+});
+
+test('runtime warmup resolves transitive parameterized indicator dependencies', () => {
+  const compiled = compileOrThrow(source(`param period integer default 20 min 2 max 50
+indicator first = sma(close, period)
+indicator second = sma(first, period)
+entry = second > 0
+exit = false
+size = all_cash
+warmup = 0`)).compiled;
+  const market = bars(Array.from({ length: 45 }, () => 10));
+  const runtime = new StrategyInterpreter({ compiled, bars: market });
+  assert.equal(runtime.warmupBars, 39);
+  assert.equal(runtime.evaluate(37, { inPosition: false, entryPrice: null, holdingBars: 0 }).entry, false);
+  assert.equal(runtime.evaluate(38, { inPosition: false, entryPrice: null, holdingBars: 0 }).entry, true);
+});
+
+test('transitive lookback includes lagged indicators and cross history', () => {
+  const compiled = compileOrThrow(source(`param period integer default 3 min 2 max 10
+indicator first = sma(close, period)
+indicator delayed = lag(first, 2)
+indicator second = sma(delayed, period)
+entry = cross_above(second, lag(second, 1))
+exit = cross_below(second, lag(second, 1))
+size = all_cash
+warmup = 0`)).compiled;
+  const runtime = new StrategyInterpreter({ compiled, bars: bars(Array.from({ length: 12 }, (_, index) => 10 + index)) });
+  assert.equal(runtime.warmupBars, 9);
+  assert.equal(runtime.evaluateIndicator('first', 1), null);
+  assert.equal(runtime.evaluateIndicator('delayed', 3), null);
+  assert.equal(runtime.evaluateIndicator('second', 5), null);
+  assert.ok(Number.isFinite(runtime.evaluateIndicator('second', 6)));
+});

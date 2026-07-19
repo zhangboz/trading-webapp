@@ -1,38 +1,58 @@
 'use strict';
 
 const { calculateFees } = require('./domain');
-const { StrategyInterpreter } = require('./strategyInterpreter');
+const { createInterpreter } = require('./strategyRegistry');
+const { createExecutionCostModel, normalizeExecutionProfile } = require('./executionProfiles');
+const { calculatePerformanceMetrics } = require('./performanceMetrics');
 
 const ENGINE_ID = 'reference';
-const ENGINE_VERSION = 2;
+const ENGINE_VERSION = 3;
 
 function round(value, digits = 8) {
   return Number(Number(value).toFixed(digits));
 }
 
-function maximumAffordableQuantity(cash, price) {
-  let quantity = Math.max(0, Math.floor(cash / (price * 1.0005)));
+function asCostModel(input = calculateFees) {
+  if (typeof input === 'function') {
+    return {
+      executionPrice: referencePrice => referencePrice,
+      fees: input,
+      slippageCost: () => 0
+    };
+  }
+  return input;
+}
+
+function maximumAffordableQuantity(cash, referencePrice, costInput = calculateFees) {
+  const costModel = asCostModel(costInput);
+  const price = costModel.executionPrice(referencePrice, 'buy');
+  let quantity = Math.max(0, Math.floor(cash / price));
   while (quantity > 0) {
-    const fees = calculateFees(quantity, price, 'buy');
+    const fees = costModel.fees(quantity, price, 'buy');
     if (quantity * price + fees.totalFees <= cash + 1e-9) return quantity;
     quantity -= 1;
   }
   return 0;
 }
 
-function benchmarkBuyAndHold(bars, startingCash) {
-  const entryPrice = bars[0].open;
-  const quantity = maximumAffordableQuantity(startingCash, entryPrice);
-  const fees = quantity > 0 ? calculateFees(quantity, entryPrice, 'buy') : { totalFees: 0 };
+function benchmarkBuyAndHold(bars, startingCash, costInput = calculateFees) {
+  const costModel = asCostModel(costInput);
+  const referencePrice = bars[0].open;
+  const entryPrice = costModel.executionPrice(referencePrice, 'buy');
+  const quantity = maximumAffordableQuantity(startingCash, referencePrice, costModel);
+  const fees = quantity > 0 ? costModel.fees(quantity, entryPrice, 'buy') : { totalFees: 0 };
+  const modeledSlippage = costModel.slippageCost(quantity, referencePrice, entryPrice);
   const cash = startingCash - quantity * entryPrice - fees.totalFees;
   const endingEquity = cash + quantity * bars.at(-1).close;
   return {
     entrySemantics: 'benchmark-first-bar-open',
     note: 'The benchmark enters at the first bar open; DSL strategies can signal only after a completed bar and therefore execute no earlier than the next bar.',
     entryTimestamp: bars[0].timestamp,
+    referencePrice: round(referencePrice, 4),
     entryPrice: round(entryPrice, 4),
     quantity,
     entryFees: round(fees.totalFees, 4),
+    modeledSlippage: round(modeledSlippage, 2),
     endingEquity: round(endingEquity, 2),
     totalReturn: round((endingEquity - startingCash) / startingCash, 8)
   };
@@ -58,13 +78,14 @@ function validateBars(bars) {
 }
 
 class ReferenceBacktestEngine {
-  constructor({ feeCalculator = calculateFees } = {}) {
+  constructor({ feeCalculator = calculateFees, executionProfile = 'baseline' } = {}) {
     this.id = ENGINE_ID;
     this.version = ENGINE_VERSION;
     this.feeCalculator = feeCalculator;
+    this.executionProfile = normalizeExecutionProfile(executionProfile);
   }
 
-  run({ compiledStrategy, parameters = {}, bars, startingCash }) {
+  run({ compiledStrategy, parameters = {}, bars, startingCash, executionProfile = this.executionProfile, riskFreeRate = 0 }) {
     validateBars(bars);
     if (!Number.isFinite(startingCash) || startingCash <= 0) {
       throw new RangeError('Starting cash must be a positive finite number');
@@ -73,7 +94,8 @@ class ReferenceBacktestEngine {
     if (!compiledStrategy || compiledStrategy.contract !== 'StrategyProgram') {
       throw new TypeError('A compiled trading DSL strategy is required');
     }
-    const interpreter = new StrategyInterpreter({ compiled: compiledStrategy, bars, parameters });
+    const interpreter = createInterpreter({ compiled: compiledStrategy, bars, parameters });
+    const costModel = createExecutionCostModel(executionProfile, { baseFeeCalculator: this.feeCalculator });
     const orders = [];
     const trades = [];
     const cashHistory = [];
@@ -87,6 +109,7 @@ class ReferenceBacktestEngine {
     let entryBarIndex = null;
     let pendingOrder = null;
     let totalFees = 0;
+    let totalSlippage = 0;
     let peakEquity = startingCash;
 
     for (let index = 0; index < bars.length; index += 1) {
@@ -95,24 +118,32 @@ class ReferenceBacktestEngine {
       if (pendingOrder) {
         const side = pendingOrder.side;
         let executionQuantity = quantity;
-        if (side === 'buy') executionQuantity = maximumAffordableQuantity(cash * pendingOrder.sizeFraction, bar.open);
+        if (side === 'buy') executionQuantity = maximumAffordableQuantity(cash * pendingOrder.sizeFraction, bar.open, costModel);
 
         if (executionQuantity > 0) {
-          const fees = this.feeCalculator(executionQuantity, bar.open, side);
-          const notional = executionQuantity * bar.open;
+          const referencePrice = bar.open;
+          const executionPrice = costModel.executionPrice(referencePrice, side);
+          const fees = costModel.fees(executionQuantity, executionPrice, side);
+          const modeledSlippage = costModel.slippageCost(executionQuantity, referencePrice, executionPrice);
+          const notional = executionQuantity * executionPrice;
           let realizedPnl = null;
 
           if (side === 'buy') {
             cash -= notional + fees.totalFees;
             quantity = executionQuantity;
             entryCost = notional + fees.totalFees;
-            entryPrice = bar.open;
+            entryPrice = executionPrice;
             entryBarIndex = index;
           } else {
             const proceeds = notional - fees.totalFees;
             cash += proceeds;
             realizedPnl = proceeds - entryCost;
-            completedRoundTrips.push(realizedPnl);
+            completedRoundTrips.push({
+              pnl: realizedPnl,
+              entryBarIndex,
+              exitBarIndex: index,
+              holdingBars: index - entryBarIndex
+            });
             quantity = 0;
             entryCost = 0;
             entryPrice = null;
@@ -121,6 +152,7 @@ class ReferenceBacktestEngine {
 
           cash = round(cash);
           totalFees = round(totalFees + fees.totalFees, 4);
+          totalSlippage = round(totalSlippage + modeledSlippage, 4);
           const trade = {
             id: `T${trades.length + 1}`,
             orderId: pendingOrder.id,
@@ -129,8 +161,10 @@ class ReferenceBacktestEngine {
             signalTimestamp: pendingOrder.signalTimestamp,
             executedAt: bar.timestamp,
             quantity: executionQuantity,
-            price: round(bar.open, 4),
+            referencePrice: round(referencePrice, 4),
+            price: round(executionPrice, 4),
             notional: round(notional, 4),
+            modeledSlippage: round(modeledSlippage, 4),
             fees: {
               commission: fees.commission,
               spreadCost: fees.spreadCost,
@@ -194,33 +228,35 @@ class ReferenceBacktestEngine {
       }
     }
 
-    const endingEquity = equityHistory.at(-1).equity;
-    const maxDrawdown = Math.max(...equityHistory.map(point => point.drawdown));
-    const wins = completedRoundTrips.filter(value => value > 0).length;
-    const benchmark = benchmarkBuyAndHold(bars, startingCash);
+    const benchmark = benchmarkBuyAndHold(bars, startingCash, costModel);
+    const performance = calculatePerformanceMetrics({
+      equityHistory,
+      positionHistory,
+      fills: trades,
+      completedRoundTrips,
+      startingCash,
+      benchmark,
+      totalFees,
+      totalSlippage,
+      timeframe: bars[0].timeframe,
+      riskFreeRate
+    });
 
     return {
       engine: { id: this.id, version: this.version, label: 'Deterministic reference engine' },
-      metrics: {
-        totalReturn: round((endingEquity - startingCash) / startingCash, 8),
-        buyAndHoldReturn: benchmark.totalReturn,
-        maximumDrawdown: round(maxDrawdown, 8),
-        fillCount: trades.length,
-        tradeCount: trades.length,
-        completedRoundTrips: completedRoundTrips.length,
-        winRate: completedRoundTrips.length ? round(wins / completedRoundTrips.length, 8) : null,
-        totalFees: round(totalFees, 2),
-        endingEquity: round(endingEquity, 2)
-      },
+      executionProfile: costModel.profile,
+      metrics: performance.metrics,
+      warnings: performance.warnings,
       benchmark,
       orders,
       fills: trades,
       trades,
-      histories: { cash: cashHistory, positions: positionHistory, equity: equityHistory },
+      roundTrips: completedRoundTrips.map(item => ({ ...item, pnl: round(item.pnl, 2) })),
+      histories: { cash: cashHistory, positions: positionHistory, equity: equityHistory, returns: performance.returns },
       assumptions: [
         'Signals use completed bars only and execute no earlier than the following bar open.',
-        'Orders fill deterministically at the next bar open with whole shares and no partial fills.',
-        'Fees use the application commission, spread-cost, and sell-side SEC-fee assumptions.',
+        `Orders fill deterministically at the next bar open with whole shares, no partial fills, and ${costModel.profile.slippage.bps} bps fixed adverse slippage.`,
+        `Fees use application commission, spread-cost, and sell-side SEC-fee assumptions multiplied by ${costModel.profile.fees.multiplier}.`,
         'Long-only positions are either fully invested or flat; open positions are marked to the final close.',
         'The buy-and-hold benchmark enters at the first bar open; the buy-and-hold DSL example signals on the first completed bar and enters at the second bar open.',
         'This reference engine is deterministic infrastructure, not production-grade fill realism.'

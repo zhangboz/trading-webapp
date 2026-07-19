@@ -3,11 +3,17 @@
 const crypto = require('crypto');
 const { ENGINE_ID, ENGINE_VERSION, ReferenceBacktestEngine } = require('./backtestEngine');
 const { validateBacktestInput, validateRunSettings } = require('./backtestValidation');
-const { compileOrThrow, compileStrategy } = require('./strategyLanguage');
+const { compileOrThrow, compileStrategy } = require('./strategyRegistry');
 const { normalizeParameters } = require('./strategyInterpreter');
 const { EXAMPLES } = require('./strategyExamples');
+const { normalizeExecutionProfile } = require('./executionProfiles');
+const {
+  compareSnapshotBars,
+  createMarketDataSnapshot,
+  decodeMarketDataSnapshot
+} = require('./marketDataSnapshot');
 
-const RECORD_VERSION = 2;
+const RECORD_VERSION = 3;
 
 class ServiceError extends Error {
   constructor(status, code, message, details) {
@@ -86,7 +92,17 @@ function serializeRun(row, { includeReport = true, includeSource = true } = {}) 
     executionSettings: parseJson(row.execution_settings_json, null),
     data: {
       source: row.data_source || null,
-      provenance: parseJson(row.data_provenance_json, null)
+      provenance: parseJson(row.data_provenance_json, null),
+      snapshot: row.market_data_snapshot_id ? {
+        id: row.market_data_snapshot_id,
+        hash: row.market_data_hash,
+        exactlyReproducible: true
+      } : {
+        id: null,
+        hash: null,
+        exactlyReproducible: false,
+        limitation: 'Legacy run does not contain exact stored market bars.'
+      }
     },
     timestamps: {
       createdAt: row.created_at,
@@ -123,6 +139,8 @@ function reportMarkdown(report) {
     `- Run: \`${report.runId}\``,
     `- Strategy version: ${report.strategy.version}`,
     `- Source hash: \`${report.strategy.contentHash}\``,
+    `- Dataset snapshot: \`${report.marketData.snapshotId || 'legacy'}\``,
+    `- Dataset hash: \`${report.marketData.hash || 'unavailable'}\``,
     `- Symbol: ${report.marketData.symbol} (${report.marketData.timeframe})`,
     `- Range: ${report.marketData.firstTimestamp} to ${report.marketData.lastTimestamp}`,
     `- Strategy return: ${percentage(metrics.totalReturn)}`,
@@ -185,6 +203,105 @@ function uniqueProvenance(bars) {
 
 function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBars, now = () => new Date() }) {
   const engine = new ReferenceBacktestEngine();
+
+  function publicDataSnapshot(snapshot, { includeBars = false } = {}) {
+    return {
+      contract: snapshot.contract,
+      version: snapshot.version,
+      id: snapshot.id,
+      hash: snapshot.hash,
+      symbol: snapshot.symbol,
+      timeframe: snapshot.timeframe,
+      firstTimestamp: snapshot.firstTimestamp,
+      lastTimestamp: snapshot.lastTimestamp,
+      barCount: snapshot.barCount,
+      sources: snapshot.sources,
+      provenance: snapshot.provenance,
+      createdAt: snapshot.createdAt,
+      canonicalizationVersion: snapshot.canonicalizationVersion,
+      storageEncoding: snapshot.storageEncoding,
+      uncompressedBytes: snapshot.uncompressedBytes,
+      compressedBytes: snapshot.compressedBytes,
+      ...(includeBars ? { bars: snapshot.bars } : {})
+    };
+  }
+
+  function getMarketDataSnapshot(id, options = {}) {
+    const row = queryOne('SELECT * FROM market_data_snapshots WHERE id = ?', [id]);
+    if (!row) throw new ServiceError(404, 'MARKET_DATA_SNAPSHOT_NOT_FOUND', `Market-data snapshot ${id} was not found`);
+    try {
+      return publicDataSnapshot(decodeMarketDataSnapshot(row), options);
+    } catch (error) {
+      throw new ServiceError(500, error.code || 'MARKET_DATA_SNAPSHOT_INTEGRITY_FAILED', error.message);
+    }
+  }
+
+  function persistMarketDataSnapshot(bars, settings) {
+    const candidate = createMarketDataSnapshot(bars, {
+      symbol: settings.symbol,
+      timeframe: settings.timeframe,
+      createdAt: now().toISOString()
+    });
+    write(() => runSQL(`
+      INSERT OR IGNORE INTO market_data_snapshots (
+        id, contract_version, canonical_hash, symbol, timeframe,
+        first_timestamp, last_timestamp, bar_count, sources_json,
+        provenance_json, created_at, canonicalization_version,
+        storage_encoding, compressed_bars_base64, uncompressed_bytes,
+        compressed_bytes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      candidate.id,
+      candidate.version,
+      candidate.hash,
+      candidate.symbol,
+      candidate.timeframe,
+      candidate.firstTimestamp,
+      candidate.lastTimestamp,
+      candidate.barCount,
+      JSON.stringify(candidate.sources),
+      JSON.stringify(candidate.provenance),
+      candidate.createdAt,
+      candidate.canonicalizationVersion,
+      candidate.storageEncoding,
+      candidate.compressedBars,
+      candidate.uncompressedBytes,
+      candidate.compressedBytes
+    ]));
+    return getMarketDataSnapshot(candidate.id, { includeBars: true });
+  }
+
+  function verifyMarketDataSnapshot(id) {
+    const snapshot = getMarketDataSnapshot(id, { includeBars: true });
+    if (!snapshot.firstTimestamp || !snapshot.lastTimestamp) {
+      throw new ServiceError(409, 'EMPTY_MARKET_DATA_SNAPSHOT', 'An empty market-data snapshot cannot be compared with the current cache');
+    }
+    const currentBars = loadMarketBars({
+      symbol: snapshot.symbol,
+      timeframe: snapshot.timeframe,
+      startDate: snapshot.firstTimestamp.slice(0, 10),
+      endDate: snapshot.lastTimestamp.slice(0, 10)
+    });
+    return {
+      snapshot: publicDataSnapshot(snapshot),
+      ...compareSnapshotBars(snapshot.bars, currentBars, {
+        symbol: snapshot.symbol,
+        timeframe: snapshot.timeframe,
+        createdAt: now().toISOString()
+      })
+    };
+  }
+
+  function resolveMarketDataSnapshot(rawInput) {
+    const snapshotId = rawInput?.marketDataSnapshotId || rawInput?.marketData?.snapshotId;
+    if (snapshotId) return getMarketDataSnapshot(snapshotId, { includeBars: true });
+    const settings = validateRunSettings(rawInput);
+    const snapshot = persistMarketDataSnapshot(loadMarketBars(settings), settings);
+    if (snapshot.barCount < 2) {
+      throw new ServiceError(422, 'INSUFFICIENT_MARKET_DATA', `At least two ${settings.timeframe} bars are required for ${settings.symbol} in the requested range`);
+    }
+    return snapshot;
+  }
 
   function validateSource(source) {
     const result = compileStrategy(source);
@@ -330,23 +447,28 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
   }
 
   function verifySnapshot(snapshot) {
-    const compilation = compileOrThrow(snapshot.source);
+    const compilation = compileOrThrow(snapshot.source, { language: snapshot.language, languageVersion: snapshot.languageVersion });
     if (compilation.sourceHash !== snapshot.contentHash || compilation.astHash !== snapshot.astHash) {
       throw new ServiceError(500, 'STRATEGY_SNAPSHOT_INTEGRITY_FAILED', 'Stored strategy source or compiled representation failed its integrity check');
     }
     return compilation;
   }
 
-  function executeSnapshot({ snapshot, settings, parameters, reproducedFrom = null }) {
+  function executeSnapshot({ snapshot, settings, parameters, reproducedFrom = null, marketDataSnapshot = null, executionProfile = 'baseline' }) {
     const compilation = verifySnapshot(snapshot);
     const normalizedParameters = normalizeParameters(compilation.compiled, parameters);
     const id = `bt_${now().toISOString().replace(/[-:.TZ]/g, '').slice(0, 17)}_${crypto.randomBytes(4).toString('hex')}`;
     const createdAt = now().toISOString();
+    const dataSnapshot = marketDataSnapshot || persistMarketDataSnapshot(loadMarketBars(settings), settings);
+    const bars = dataSnapshot.bars;
+    const normalizedExecutionProfile = normalizeExecutionProfile(executionProfile);
     const executionSettings = {
       signalTiming: 'completed-bar',
       executionTiming: 'next-bar-open',
       quantityMode: 'whole-shares',
       feeModel: 'application-paper-fees-v1',
+      executionProfile: normalizedExecutionProfile,
+      annualRiskFreeRate: settings.riskFreeRate,
       engine: { id: ENGINE_ID, version: ENGINE_VERSION },
       ...(reproducedFrom ? { reproducedFrom } : {})
     };
@@ -358,6 +480,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         astHash: snapshot.astHash,
         parameters: normalizedParameters
       },
+      marketDataSnapshot: { id: dataSnapshot.id, hash: dataSnapshot.hash },
       ...settings,
       executionSettings
     };
@@ -369,8 +492,9 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         strategy_language_version, strategy_ast_json, strategy_content_hash,
         strategy_ast_hash, engine_id, engine_version, symbol, timeframe,
         start_date, end_date, starting_cash, parameters_json, input_json,
-        execution_settings_json, created_at, updated_at
-      ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        execution_settings_json, market_data_snapshot_id, market_data_hash,
+        created_at, updated_at
+      ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       id,
       RECORD_VERSION,
@@ -393,6 +517,8 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       JSON.stringify(normalizedParameters),
       JSON.stringify(input),
       JSON.stringify(executionSettings),
+      dataSnapshot.id,
+      dataSnapshot.hash,
       createdAt,
       createdAt
     ]));
@@ -400,7 +526,6 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
     try {
       const startedAt = now().toISOString();
       write(() => runSQL("UPDATE backtest_runs SET state = 'running', started_at = ?, updated_at = ? WHERE id = ? AND state = 'queued'", [startedAt, startedAt, id]));
-      const bars = loadMarketBars(settings);
       if (bars.length < 2) {
         throw new ServiceError(422, 'INSUFFICIENT_MARKET_DATA', `At least two ${settings.timeframe} bars are required for ${settings.symbol} in the requested range`);
       }
@@ -408,7 +533,9 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         compiledStrategy: compilation.compiled,
         parameters: normalizedParameters,
         bars,
-        startingCash: settings.startingCash
+        startingCash: settings.startingCash,
+        executionProfile: normalizedExecutionProfile,
+        riskFreeRate: settings.riskFreeRate
       });
       const provenance = uniqueProvenance(bars);
       const completedAt = now().toISOString();
@@ -421,7 +548,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       };
       const report = {
         contract: 'Report',
-        version: 2,
+        version: 3,
         runId: id,
         generatedAt: completedAt,
         ...(reproducedFrom ? { reproductionOf: reproducedFrom } : {}),
@@ -440,6 +567,12 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         executionSettings,
         engine: result.engine,
         marketData: {
+          contract: dataSnapshot.contract,
+          snapshotId: dataSnapshot.id,
+          hash: dataSnapshot.hash,
+          exactlyReproducible: true,
+          canonicalizationVersion: dataSnapshot.canonicalizationVersion,
+          storageEncoding: dataSnapshot.storageEncoding,
           symbol: settings.symbol,
           timeframe: settings.timeframe,
           barCount: bars.length,
@@ -450,6 +583,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         },
         startingCash: settings.startingCash,
         metrics: result.metrics,
+        warnings: result.warnings,
         benchmark: result.benchmark,
         assumptions: result.assumptions,
         orders: result.orders,
@@ -500,7 +634,8 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         astHash: strategy.astHash
       },
       settings,
-      parameters: rawInput.parameters ?? rawInput.strategy?.parameters ?? {}
+      parameters: rawInput.parameters ?? rawInput.strategy?.parameters ?? {},
+      executionProfile: rawInput.executionProfile ?? 'baseline'
     });
   }
 
@@ -514,7 +649,30 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       startDate: legacy.startDate,
       endDate: legacy.endDate,
       timeframe: legacy.timeframe,
-      startingCash: legacy.startingCash
+      startingCash: legacy.startingCash,
+      riskFreeRate: rawInput.riskFreeRate,
+      executionProfile: rawInput.executionProfile
+    });
+  }
+
+  function runFromExactBars({ strategySnapshot, parameters, bars, startingCash, executionProfile = 'baseline', riskFreeRate = 0, reproducedFrom }) {
+    if (!Array.isArray(bars) || bars.length < 2) throw new ServiceError(422, 'INSUFFICIENT_MARKET_DATA', 'Exact evaluation reproduction requires at least two stored bars');
+    const settings = validateRunSettings({
+      symbol: bars[0].symbol,
+      timeframe: bars[0].timeframe,
+      startDate: bars[0].timestamp.slice(0, 10),
+      endDate: bars.at(-1).timestamp.slice(0, 10),
+      startingCash,
+      riskFreeRate
+    });
+    const dataSnapshot = persistMarketDataSnapshot(bars, settings);
+    return executeSnapshot({
+      snapshot: strategySnapshot,
+      settings,
+      parameters,
+      executionProfile,
+      marketDataSnapshot: dataSnapshot,
+      reproducedFrom
     });
   }
 
@@ -524,12 +682,20 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
     if (!row.strategy_source_text || !row.strategy_content_hash || !row.strategy_ast_hash) {
       throw new ServiceError(409, 'RUN_NOT_REPRODUCIBLE', 'This legacy run does not contain a v2 source snapshot');
     }
+    if (!row.market_data_snapshot_id || !row.market_data_hash) {
+      throw new ServiceError(409, 'RUN_NOT_EXACTLY_DATA_REPRODUCIBLE', 'This legacy run does not contain exact immutable market bars');
+    }
+    const dataSnapshot = getMarketDataSnapshot(row.market_data_snapshot_id, { includeBars: true });
+    if (dataSnapshot.hash !== row.market_data_hash) {
+      throw new ServiceError(500, 'RUN_MARKET_DATA_HASH_MISMATCH', 'The run market-data hash does not match its stored snapshot');
+    }
     const settings = validateRunSettings({
       symbol: row.symbol,
       startDate: row.start_date,
       endDate: row.end_date,
       timeframe: row.timeframe,
-      startingCash: Number(row.starting_cash)
+      startingCash: Number(row.starting_cash),
+      riskFreeRate: parseJson(row.execution_settings_json, {})?.annualRiskFreeRate ?? 0
     });
     return executeSnapshot({
       snapshot: {
@@ -545,7 +711,9 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
       },
       settings,
       parameters: parseJson(row.parameters_json, {}),
-      reproducedFrom: id
+      reproducedFrom: id,
+      marketDataSnapshot: dataSnapshot,
+      executionProfile: parseJson(row.execution_settings_json, {})?.executionProfile || 'baseline'
     });
   }
 
@@ -554,14 +722,18 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
   return {
     createStrategyVersion,
     getRun,
+    getMarketDataSnapshot,
     getStrategy,
     getStrategyVersion,
     listRuns,
     listStrategies,
     reproduceRun,
+    resolveMarketDataSnapshot,
     runBacktest,
+    runFromExactBars,
     runSavedStrategy,
-    validateSource
+    validateSource,
+    verifyMarketDataSnapshot
   };
 }
 

@@ -199,4 +199,40 @@ export async function reproduceBacktest(runId) {
   return response.data.run
 }
 
+export async function previewExperiment(input) {
+  const response = await request('/experiments/preview', { method: 'POST', body: JSON.stringify(input) })
+  return response.data
+}
+
+export async function createExperiment(input) {
+  const response = await request('/experiments', { method: 'POST', body: JSON.stringify(input) })
+  return response.data.experiment
+}
+
+export async function listExperiments(limit = 30) {
+  const response = await request(`/experiments?limit=${encodeURIComponent(limit)}`)
+  return response.data.experiments
+}
+
+export async function getExperiment(experimentId, includeEvaluations = false) {
+  const suffix = includeEvaluations ? '?evaluations=full' : ''
+  const response = await request(`/experiments/${encodeURIComponent(experimentId)}${suffix}`)
+  return response.data.experiment
+}
+
+export async function cancelExperiment(experimentId) {
+  const response = await request(`/experiments/${encodeURIComponent(experimentId)}/cancel`, { method: 'POST' })
+  return response.data.experiment
+}
+
+export async function getExperimentReport(experimentId) {
+  const response = await request(`/experiments/${encodeURIComponent(experimentId)}/report`)
+  return response.data.report
+}
+
+export async function getStrategyCapabilities() {
+  const response = await request('/strategy-language/capabilities')
+  return response.data.capabilities
+}
+
 export { normalizePortfolio }

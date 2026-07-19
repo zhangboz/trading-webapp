@@ -59,6 +59,11 @@ test('backtest migration preserves legacy daily cache rows and is repeatable', a
   assert.notEqual(minuteProvenance.normalizedFrom, 'legacy-daily-cache');
   assert.equal(database.exec('SELECT COUNT(*) FROM strategy_definitions')[0].values[0][0], 2);
   assert.equal(tableColumns(database, 'backtest_runs').has('strategy_source_text'), true);
+  assert.equal(tableColumns(database, 'backtest_runs').has('market_data_snapshot_id'), true);
+  assert.equal(tableColumns(database, 'backtest_runs').has('market_data_hash'), true);
   assert.equal(database.exec("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'strategy_versions'")[0].values[0][0], 1);
+  assert.equal(database.exec("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'market_data_snapshots'")[0].values[0][0], 1);
+  assert.equal(database.exec("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'experiments'")[0].values[0][0], 1);
+  assert.equal(database.exec("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'experiment_evaluations'")[0].values[0][0], 1);
   database.close();
 });

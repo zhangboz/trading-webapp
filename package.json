@@ -11,7 +11,8 @@
     "build": "npm --prefix client run build",
     "test": "npm --prefix server test",
     "backtest": "node server/backtest-cli.js",
-    "strategy": "node server/strategy-cli.js"
+    "strategy": "node server/strategy-cli.js",
+    "experiment": "node server/experiment-cli.js"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"

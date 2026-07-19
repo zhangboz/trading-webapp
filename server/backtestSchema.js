@@ -111,6 +111,81 @@ function applyBacktestSchema(db) {
       FOREIGN KEY (strategy_id) REFERENCES strategies(strategy_id)
     );
 
+    CREATE TABLE IF NOT EXISTS market_data_snapshots (
+      id TEXT PRIMARY KEY,
+      contract_version INTEGER NOT NULL,
+      canonical_hash TEXT NOT NULL UNIQUE,
+      symbol TEXT NOT NULL,
+      timeframe TEXT NOT NULL,
+      first_timestamp TEXT,
+      last_timestamp TEXT,
+      bar_count INTEGER NOT NULL,
+      sources_json TEXT NOT NULL,
+      provenance_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      canonicalization_version INTEGER NOT NULL,
+      storage_encoding TEXT NOT NULL,
+      compressed_bars_base64 TEXT NOT NULL,
+      uncompressed_bytes INTEGER NOT NULL,
+      compressed_bytes INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS experiment_specs (
+      id TEXT PRIMARY KEY,
+      contract_version INTEGER NOT NULL,
+      spec_hash TEXT NOT NULL UNIQUE,
+      spec_json TEXT NOT NULL,
+      strategy_source_text TEXT NOT NULL,
+      strategy_ast_json TEXT NOT NULL,
+      market_data_snapshot_id TEXT NOT NULL,
+      market_data_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS experiments (
+      id TEXT PRIMARY KEY,
+      record_version INTEGER NOT NULL,
+      spec_id TEXT NOT NULL,
+      spec_hash TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'completed', 'failed', 'cancelling', 'cancelled')),
+      completed_evaluations INTEGER NOT NULL DEFAULT 0,
+      total_evaluations INTEGER NOT NULL,
+      progress_percentage REAL NOT NULL DEFAULT 0,
+      current_work_json TEXT,
+      request_json TEXT NOT NULL,
+      result_json TEXT,
+      report_json TEXT,
+      failure_code TEXT,
+      failure_message TEXT,
+      failure_details_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      cancel_requested_at TEXT,
+      recovery_count INTEGER NOT NULL DEFAULT 0,
+      reproduced_from_experiment_id TEXT,
+      FOREIGN KEY (spec_id) REFERENCES experiment_specs(id)
+    );
+
+    CREATE TABLE IF NOT EXISTS experiment_evaluations (
+      id TEXT PRIMARY KEY,
+      experiment_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      role TEXT NOT NULL,
+      fold INTEGER,
+      candidate_index INTEGER,
+      parameters_json TEXT NOT NULL,
+      execution_profile_json TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      metrics_json TEXT NOT NULL,
+      warnings_json TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(experiment_id, sequence),
+      FOREIGN KEY (experiment_id) REFERENCES experiments(id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_price_cache_normalized
       ON price_cache(symbol, timeframe, timestamp);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_price_cache_bar_identity
@@ -121,6 +196,14 @@ function applyBacktestSchema(db) {
       ON backtest_runs(state, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_strategy_versions_recent
       ON strategy_versions(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_market_data_snapshots_lookup
+      ON market_data_snapshots(symbol, timeframe, first_timestamp, last_timestamp);
+    CREATE INDEX IF NOT EXISTS idx_experiments_recent
+      ON experiments(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_experiments_queue
+      ON experiments(state, created_at ASC);
+    CREATE INDEX IF NOT EXISTS idx_experiment_evaluations_parent
+      ON experiment_evaluations(experiment_id, sequence);
   `);
 
   const runSnapshotColumns = [
@@ -131,7 +214,9 @@ function applyBacktestSchema(db) {
     ['strategy_ast_json', 'TEXT'],
     ['strategy_content_hash', 'TEXT'],
     ['strategy_ast_hash', 'TEXT'],
-    ['execution_settings_json', 'TEXT']
+    ['execution_settings_json', 'TEXT'],
+    ['market_data_snapshot_id', 'TEXT'],
+    ['market_data_hash', 'TEXT']
   ];
   for (const [name, definition] of runSnapshotColumns) {
     ensureColumn(db, 'backtest_runs', name, definition);

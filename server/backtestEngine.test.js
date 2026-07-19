@@ -108,3 +108,52 @@ test('buy-and-hold DSL next-bar entry is explicitly distinct from the first-open
   assert.equal(result.fills[0].executedAt, marketBars[1].timestamp);
   assert.match(result.benchmark.note, /second|next bar/i);
 });
+
+test('injected fees are used consistently for affordability, fills, and benchmark', () => {
+  const fixedPerShareFees = quantity => ({
+    commission: quantity,
+    spreadCost: 0,
+    secFee: 0,
+    totalFees: quantity
+  });
+  const enterImmediately = compileOrThrow(`strategy fee-seam version 1
+name "Fee seam"
+description "Affordability fixture."
+market open, high, low, close, bar_index
+entry = bar_index == 0
+exit = false
+size = all_cash
+warmup = 0`).compiled;
+  const result = new ReferenceBacktestEngine({ feeCalculator: fixedPerShareFees }).run({
+    compiledStrategy: enterImmediately,
+    bars: bars([10, 10, 10]),
+    startingCash: 100
+  });
+  assert.equal(result.fills[0].quantity, 9);
+  assert.equal(result.fills[0].fees.total, 9);
+  assert.equal(result.fills[0].cashAfter, 1);
+  assert.equal(result.benchmark.quantity, 9);
+  assert.equal(result.benchmark.entryFees, 9);
+});
+
+test('baseline and conservative execution profiles are deterministic and meaningfully different', () => {
+  const input = {
+    compiledStrategy,
+    parameters,
+    bars: bars([10, 9, 8, 12, 13, 7, 6], [10, 9, 8, 12, 20, 7, 5]),
+    startingCash: 10000
+  };
+  const engine = new ReferenceBacktestEngine();
+  const baseline = engine.run({ ...input, executionProfile: 'baseline' });
+  const conservative = engine.run({ ...input, executionProfile: 'conservative' });
+  assert.deepEqual(engine.run({ ...input, executionProfile: 'baseline' }), baseline);
+  assert.deepEqual(engine.run({ ...input, executionProfile: 'conservative' }), conservative);
+  assert.equal(baseline.executionProfile.id, 'baseline-v1');
+  assert.equal(conservative.executionProfile.id, 'conservative-v1');
+  assert.equal(baseline.metrics.modeledSlippage, 0);
+  assert.ok(conservative.metrics.modeledSlippage > 0);
+  assert.ok(conservative.metrics.totalFees > baseline.metrics.totalFees);
+  assert.ok(conservative.metrics.endingEquity < baseline.metrics.endingEquity);
+  assert.ok(conservative.fills[0].price > conservative.fills[0].referencePrice);
+  assert.ok(conservative.fills[1].price < conservative.fills[1].referencePrice);
+});

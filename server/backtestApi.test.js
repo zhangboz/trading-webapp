@@ -64,7 +64,9 @@ test('backtest API creates, retrieves, lists, and reports a completed run', asyn
   assert.equal(createResponse.status, 201);
   assert.equal(created.contract, 'BacktestRunResponse');
   assert.equal(created.data.run.state, 'completed');
-  assert.equal(created.data.run.recordVersion, 2);
+  assert.equal(created.data.run.recordVersion, 3);
+  assert.equal(created.data.run.data.snapshot.exactlyReproducible, true);
+  assert.match(created.data.run.data.snapshot.hash, /^[a-f0-9]{64}$/);
   assert.equal(typeof created.data.run.metrics.totalReturn, 'number');
   const runId = created.data.run.id;
 
@@ -86,6 +88,7 @@ test('backtest API creates, retrieves, lists, and reports a completed run', asyn
   assert.ok(report.data.report.assumptions.length >= 4);
   assert.equal(report.data.report.marketData.sources.includes('DEMO'), true);
   assert.equal(report.data.report.sourceSnapshot.contentHash, created.data.run.strategy.contentHash);
+  assert.equal(report.data.report.marketData.hash, created.data.run.data.snapshot.hash);
 });
 
 test('strategy APIs validate, save immutable versions, list, retrieve, and reject conflicting source', async () => {

@@ -59,12 +59,24 @@ function finiteOrNull(value) {
   return Number.isFinite(value) ? value : null;
 }
 
-function runtimeLookback(node, parameters) {
+function runtimeLookback(node, parameters, indicators = new Map(), memo = new Map(), visiting = new Set()) {
   if (!node) return 0;
-  if (node.kind === 'binary') return Math.max(runtimeLookback(node.left, parameters), runtimeLookback(node.right, parameters));
-  if (node.kind === 'unary') return runtimeLookback(node.argument, parameters);
+  if (node.kind === 'identifier' && indicators.has(node.name)) {
+    if (memo.has(node.name)) return memo.get(node.name);
+    if (visiting.has(node.name)) throw new StrategyRuntimeError('DSL_INVALID_COMPILED_PROGRAM', `Cyclic indicator dependency involving ${node.name}.`);
+    visiting.add(node.name);
+    const result = runtimeLookback(indicators.get(node.name), parameters, indicators, memo, visiting);
+    visiting.delete(node.name);
+    memo.set(node.name, result);
+    return result;
+  }
+  if (node.kind === 'binary') return Math.max(
+    runtimeLookback(node.left, parameters, indicators, memo, visiting),
+    runtimeLookback(node.right, parameters, indicators, memo, visiting)
+  );
+  if (node.kind === 'unary') return runtimeLookback(node.argument, parameters, indicators, memo, visiting);
   if (node.kind !== 'call') return 0;
-  const child = Math.max(0, ...node.args.map(arg => runtimeLookback(arg, parameters)));
+  const child = Math.max(0, ...node.args.map(arg => runtimeLookback(arg, parameters, indicators, memo, visiting)));
   const value = argument => {
     const literal = literalNumber(argument);
     if (literal != null) return literal;
@@ -98,7 +110,8 @@ class StrategyInterpreter {
       compiled.size?.fraction,
       ...compiled.risk.map(item => item.expression)
     ].filter(Boolean);
-    const derived = Math.max(0, ...expressions.map(node => runtimeLookback(node, this.parameters)));
+    const lookbackMemo = new Map();
+    const derived = Math.max(0, ...expressions.map(node => runtimeLookback(node, this.parameters, this.indicatorDefinitions, lookbackMemo)));
     this.warmupBars = Math.max(declared, derived + 1);
   }
 
@@ -160,7 +173,7 @@ class StrategyInterpreter {
         const right = this.evaluateNode(node.right, index);
         if (node.operator === 'and') value = Boolean(left) && Boolean(right);
         else if (node.operator === 'or') value = Boolean(left) || Boolean(right);
-        else if (left == null || right == null) value = ['!='].includes(node.operator) ? left !== right : false;
+        else if (left == null || right == null) value = ['>', '>=', '<', '<=', '==', '!='].includes(node.operator) ? false : null;
         else if (node.operator === '+') value = finiteOrNull(left + right);
         else if (node.operator === '-') value = finiteOrNull(left - right);
         else if (node.operator === '*') value = finiteOrNull(left * right);

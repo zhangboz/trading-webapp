@@ -1,5 +1,6 @@
 import StrategyEditor from './StrategyEditor'
 import BacktestRuns from './BacktestRuns'
+import ExperimentLab from './ExperimentLab'
 
 function StrategyWorkbench({ route, navigate }) {
   return (
@@ -26,13 +27,23 @@ function StrategyWorkbench({ route, navigate }) {
           >
             Backtest runs
           </button>
+          <button
+            type="button"
+            className={route.page === 'experiments' ? 'active' : ''}
+            aria-current={route.page === 'experiments' ? 'page' : undefined}
+            onClick={() => navigate({ page: 'experiments' })}
+          >
+            Experiments
+          </button>
         </nav>
       </div>
 
       {route.page === 'strategies' ? (
         <StrategyEditor navigate={navigate} />
-      ) : (
+      ) : route.page === 'runs' ? (
         <BacktestRuns runId={route.runId} navigate={navigate} />
+      ) : (
+        <ExperimentLab experimentId={route.experimentId} navigate={navigate} />
       )}
     </main>
   )

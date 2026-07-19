@@ -17,6 +17,8 @@ const {
 } = require('./demoMarket');
 const { applyBacktestSchema } = require('./backtestSchema');
 const { createBacktestService } = require('./backtestService');
+const { createExperimentService } = require('./experimentService');
+const { capabilityManifest } = require('./strategyRegistry');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
@@ -63,6 +65,7 @@ let isRateLimited = false;
 let rateLimitResetTime = null;
 let isSchedulerRunning = false;
 let backtestService = null;
+let experimentService = null;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -555,6 +558,13 @@ async function initDB({ silent = false } = {}) {
     write: withTransaction,
     loadMarketBars: normalizedMarketBars
   });
+  experimentService = createExperimentService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    backtestService
+  });
   if (!silent) console.log(`Database initialized: ${dbPath}`);
 }
 
@@ -563,8 +573,15 @@ function getBacktestService() {
   return backtestService;
 }
 
+function getExperimentService() {
+  if (!experimentService) throw new Error('Database has not been initialized');
+  return experimentService;
+}
+
 function closeDatabase() {
   if (!db) return;
+  experimentService?.stop().catch(() => {});
+  experimentService = null;
   saveDB();
   db.close();
   db = null;
@@ -1308,6 +1325,136 @@ app.get('/api/strategies/:id', (req, res, next) => {
   }
 });
 
+app.get('/api/strategy-language/capabilities', (req, res) => {
+  res.json({
+    contract: 'TradingDslCapabilityResponse',
+    version: 1,
+    data: { capabilities: capabilityManifest() }
+  });
+});
+
+app.post('/api/experiments/preview', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentPreviewResponse',
+      version: 1,
+      data: getExperimentService().previewExperiment(req.body)
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/compare', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentComparisonResponse',
+      version: 1,
+      data: { comparison: getExperimentService().compareExperiments(req.body?.experimentIds) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments', (req, res, next) => {
+  try {
+    const experiment = getExperimentService().createExperiment(req.body);
+    res.status(202).json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentListResponse',
+      version: 1,
+      data: { experiments: getExperimentService().listExperiments({ limit: req.query.limit, state: req.query.state || null }) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/:id/cancel', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment: getExperimentService().cancelExperiment(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/:id/reproduce', (req, res, next) => {
+  try {
+    res.status(202).json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment: getExperimentService().reproduceExperiment(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/report', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentReportResponse',
+      version: 1,
+      data: { report: getExperimentService().getExperimentReport(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/:id/evaluations/:evaluationId/reproduce', (req, res, next) => {
+  try {
+    res.status(201).json({
+      contract: 'BacktestRunResponse',
+      version: 3,
+      data: { run: getExperimentService().reproduceEvaluation(String(req.params.id), String(req.params.evaluationId)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/evaluations/:evaluationId', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentEvaluationResponse',
+      version: 1,
+      data: { evaluation: getExperimentService().getEvaluation(String(req.params.id), String(req.params.evaluationId)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id', (req, res, next) => {
+  try {
+    const includeEvaluations = req.query.evaluations === 'full';
+    res.json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment: getExperimentService().getExperiment(String(req.params.id), { includeResult: true, includeEvaluations }) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/market-data-snapshots/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'MarketDataSnapshotResponse',
+      version: 1,
+      data: { snapshot: getBacktestService().getMarketDataSnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/market-data-snapshots/:id/verify', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'MarketDataSnapshotVerificationResponse',
+      version: 1,
+      data: { verification: getBacktestService().verifyMarketDataSnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/backtests', (req, res, next) => {
   try {
     const run = getBacktestService().runBacktest(req.body);
@@ -1585,6 +1732,7 @@ module.exports = {
   app,
   closeDatabase,
   getBacktestService,
+  getExperimentService,
   initDB,
   startServer
 };

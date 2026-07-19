@@ -33,7 +33,7 @@ function validDate(value) {
 
 function numberValue(value) {
   if (typeof value === 'number') return value;
-  if (typeof value === 'string' && value.trim() && /^\d+(?:\.\d+)?$/.test(value.trim())) {
+  if (typeof value === 'string' && value.trim() && /^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) {
     return Number(value);
   }
   return NaN;
@@ -61,8 +61,12 @@ function validateRunSettings(input) {
   }
   const timeframe = String(input.timeframe || '1d').trim().toLowerCase();
   if (!['1d', '1m'].includes(timeframe)) details.push({ field: 'timeframe', message: 'must be one of: 1d, 1m' });
+  const riskFreeRate = numberValue(input.riskFreeRate ?? 0);
+  if (!Number.isFinite(riskFreeRate) || riskFreeRate < -0.2 || riskFreeRate > 1) {
+    details.push({ field: 'riskFreeRate', message: 'must be between -0.2 and 1 as an annual decimal rate' });
+  }
   if (details.length) throw new BacktestValidationError('Backtest input validation failed', details);
-  return { symbol, startDate, endDate, startingCash, timeframe };
+  return { symbol, startDate, endDate, startingCash, timeframe, riskFreeRate };
 }
 
 function validateBacktestInput(input) {
