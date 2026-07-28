@@ -22,7 +22,8 @@ function shortHash(value) {
 function sourceBadge(providerKind) {
   if (providerKind === 'demo') return 'Demo';
   if (providerKind === 'csv') return 'CSV import';
-  return 'Real provider';
+  if (providerKind === 'real-provider' || providerKind === 'public-external') return 'Public external / real historical';
+  return 'Legacy / unknown';
 }
 
 function encodeBars(bars) {
@@ -278,9 +279,10 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
         origin_dataset_id = COALESCE(origin_dataset_id, ?), provider_id = COALESCE(provider_id, ?),
         provider_kind = COALESCE(provider_kind, ?), adjustment_status = COALESCE(adjustment_status, ?),
         dataset_identity = COALESCE(dataset_identity, ?), retrieved_at = COALESCE(retrieved_at, ?),
-        quality_report_json = COALESCE(quality_report_json, ?)
+        quality_report_json = COALESCE(quality_report_json, ?),
+        provider_metadata_json = COALESCE(provider_metadata_json, ?)
         WHERE id = ?`, [id, ingestion.provider.id, ingestion.provider.kind, ingestion.request.adjustmentStatus,
-        ingestion.datasetIdentity, ingestion.retrievedAt, JSON.stringify(quality), snapshot.id]);
+        ingestion.datasetIdentity, ingestion.retrievedAt, JSON.stringify(quality), JSON.stringify(ingestion.metadata || {}), snapshot.id]);
     });
     return getDataset(id, { includeRevisions: true });
   }
@@ -360,6 +362,41 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
     return persistPreview(previewId, { datasetId: id, name });
   }
 
+  async function syncTiingoDataset(input = {}) {
+    const adjustmentStatus = String(input.adjustmentStatus || 'provider-adjusted').trim().toLowerCase();
+    const symbol = String(input.symbol || '').trim().toUpperCase();
+    const existing = queryOne(`SELECT * FROM market_datasets
+      WHERE provider_id = 'tiingo-eod' AND symbol = ? AND timeframe = '1d' AND adjustment_status = ?
+      ORDER BY created_at ASC LIMIT 1`, [symbol, adjustmentStatus]);
+    const previous = existing ? getDataset(existing.id, { includeRevisions: true }) : null;
+    const preview = await previewDataset('tiingo-eod', {
+      ...input,
+      symbol,
+      timeframe: '1d',
+      timezone: 'America/New_York',
+      session: 'us-equities-core',
+      adjustmentStatus
+    });
+    if (!preview.canPersist) return { preview, dataset: null, previous };
+    const dataset = persistPreview(preview.id, {
+      datasetId: existing?.id || null,
+      name: input.name || existing?.name || `${symbol} Tiingo ${adjustmentStatus}`
+    });
+    return {
+      preview,
+      dataset,
+      previous,
+      revisionEvidence: {
+        previousRevisionId: previous?.currentRevisionId || null,
+        previousSnapshotId: previous?.currentSnapshot?.id || null,
+        currentRevisionId: dataset.currentRevisionId,
+        currentSnapshotId: dataset.currentSnapshot?.id || null,
+        contentChanged: Boolean(previous && previous.currentSnapshot?.id !== dataset.currentSnapshot?.id),
+        cacheChanges: preview.metadata?.cache?.changeEvidence || null
+      }
+    };
+  }
+
   return {
     capabilities: () => providerRegistry.capabilities(),
     createSnapshot,
@@ -374,6 +411,7 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
     previewDataset,
     previewRefresh,
     refreshDataset,
+    syncTiingoDataset,
     verifySnapshot
   };
 }

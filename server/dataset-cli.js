@@ -7,7 +7,11 @@ const { ServiceError } = require('./backtestService');
 const COMMANDS = new Set([
   'capabilities', 'preview', 'import', 'ingest', 'list', 'status', 'details',
   'quality', 'snapshots', 'snapshot-create', 'snapshot-verify',
-  'refresh-preview', 'refresh'
+  'refresh-preview', 'refresh',
+  'tiingo-cache-status', 'tiingo-budget-status', 'tiingo-estimate',
+  'tiingo-ingest', 'tiingo-cache-only', 'tiingo-refresh-tail',
+  'tiingo-force-revalidate', 'tiingo-cache-list', 'tiingo-cache-verify',
+  'tiingo-report'
 ]);
 
 function parseFlags(argv) {
@@ -52,7 +56,10 @@ function providerInput(values) {
     timezone: 'America/New_York',
     session: 'us-equities-core'
   };
+  if (values.mode || values['cache-mode']) input.cacheMode = values.mode || values['cache-mode'];
+  if (values['tail-sessions']) input.tailSessions = values['tail-sessions'];
   if (values['csv-file']) input.csvText = fs.readFileSync(path.resolve(values['csv-file']), 'utf8');
+  if (values['provenance-manifest']) input.provenanceManifest = JSON.parse(fs.readFileSync(path.resolve(values['provenance-manifest']), 'utf8'));
   return input;
 }
 
@@ -67,20 +74,21 @@ async function main() {
     serverModule = require('./index');
     await serverModule.initDB({ silent: true });
     const datasets = serverModule.getMarketDatasetService();
+    const tiingo = serverModule.getTiingoCacheService();
     let data;
 
     if (command === 'capabilities') {
       requireOnly(values, []);
       data = { capabilities: datasets.capabilities() };
     } else if (command === 'preview') {
-      requireOnly(values, ['provider', 'symbol', 'timeframe', 'from', 'to', 'adjustment-status', 'csv-file']);
+      requireOnly(values, ['provider', 'symbol', 'timeframe', 'from', 'to', 'adjustment-status', 'csv-file', 'provenance-manifest']);
       data = { preview: await datasets.previewDataset(values.provider, providerInput(values)) };
       if (!data.preview.canPersist) process.exitCode = 2;
     } else if (command === 'import') {
       requireOnly(values, ['preview-id', 'name']);
       data = { dataset: datasets.persistPreview(values['preview-id'], { name: values.name || null }) };
     } else if (command === 'ingest') {
-      requireOnly(values, ['provider', 'symbol', 'timeframe', 'from', 'to', 'adjustment-status', 'csv-file', 'name']);
+      requireOnly(values, ['provider', 'symbol', 'timeframe', 'from', 'to', 'adjustment-status', 'csv-file', 'provenance-manifest', 'name']);
       const preview = await datasets.previewDataset(values.provider, providerInput(values));
       if (!preview.canPersist) {
         throw new ServiceError(422, 'DATASET_QUALITY_REJECTED', 'Dataset quality validation rejected the ingestion', preview.quality.errors);
@@ -112,12 +120,43 @@ async function main() {
       requireOnly(values, ['dataset-id', 'snapshot-id']);
       data = { verification: datasets.verifySnapshot(values['dataset-id'], values['snapshot-id'] || null) };
     } else if (command === 'refresh-preview') {
-      requireOnly(values, ['dataset-id', 'from', 'to', 'adjustment-status', 'csv-file']);
+      requireOnly(values, ['dataset-id', 'from', 'to', 'adjustment-status', 'csv-file', 'provenance-manifest']);
       data = await datasets.previewRefresh(values['dataset-id'], providerInput(values));
       if (!data.preview.canPersist) process.exitCode = 2;
     } else if (command === 'refresh') {
       requireOnly(values, ['dataset-id', 'preview-id', 'name']);
       data = { dataset: datasets.refreshDataset(values['dataset-id'], values['preview-id'], { name: values.name || null }) };
+    } else if (command === 'tiingo-cache-status') {
+      requireOnly(values, []);
+      data = { status: tiingo.cacheStatus() };
+    } else if (command === 'tiingo-budget-status') {
+      requireOnly(values, []);
+      data = { budget: tiingo.budgetStatus() };
+    } else if (command === 'tiingo-cache-list') {
+      requireOnly(values, []);
+      const status = tiingo.cacheStatus();
+      data = { symbols: status.cachedSymbols, lastCompletedSession: status.lastCompletedSession };
+    } else if (command === 'tiingo-estimate') {
+      requireOnly(values, ['symbol', 'from', 'to', 'mode', 'tail-sessions']);
+      data = { estimate: tiingo.estimate(providerInput(values)) };
+    } else if (['tiingo-ingest', 'tiingo-cache-only', 'tiingo-refresh-tail', 'tiingo-force-revalidate'].includes(command)) {
+      requireOnly(values, ['symbol', 'from', 'to', 'adjustment-status', 'name', 'tail-sessions']);
+      const mode = {
+        'tiingo-ingest': 'cache-first',
+        'tiingo-cache-only': 'cache-only',
+        'tiingo-refresh-tail': 'refresh-tail',
+        'tiingo-force-revalidate': 'force-revalidate'
+      }[command];
+      const input = { ...providerInput(values), cacheMode: mode };
+      data = { estimate: tiingo.estimate(input), ...(await datasets.syncTiingoDataset({ ...input, name: values.name || null })) };
+      if (!data.dataset) process.exitCode = 2;
+    } else if (command === 'tiingo-cache-verify') {
+      requireOnly(values, ['symbol', 'dataset-id', 'snapshot-id']);
+      data = { cache: tiingo.verifyCache(values.symbol || null) };
+      if (values['dataset-id']) data.snapshot = datasets.verifySnapshot(values['dataset-id'], values['snapshot-id'] || null);
+    } else if (command === 'tiingo-report') {
+      requireOnly(values, ['limit']);
+      data = { report: tiingo.acquisitionReport({ limit: values.limit }) };
     }
 
     process.stdout.write(`${JSON.stringify(envelope(command, data))}\n`);

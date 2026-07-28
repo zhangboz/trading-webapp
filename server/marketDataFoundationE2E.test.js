@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -16,6 +17,8 @@ let directory;
 test.before(async () => {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'market-foundation-e2e-'));
   process.env.TRADING_DB_PATH = path.join(directory, 'test.db');
+  process.env.TIINGO_API_KEY = '';
+  process.env.TIINGO_SCHEDULER_ENABLED = 'false';
   ({ app: api, closeDatabase, initDB: initialize } = require('./index'));
   await initialize({ silent: true });
   await new Promise((resolve, reject) => {
@@ -44,11 +47,26 @@ function post(route, body) {
   return json(route, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 
-async function importCsv({ csvText, symbol = 'TEST', timeframe, startDate, endDate, name }) {
+function fixtureManifest(csvText, { symbol = 'TEST', timeframe = '1d', adjustmentPolicy = 'raw' } = {}) {
+  return {
+    contract: 'MarketDataProvenanceManifest', version: 1,
+    sourceName: 'E2E authorized export fixture', homepageUrl: 'https://provider.example/',
+    sourceUrl: `https://provider.example/exports/${symbol.toLowerCase()}.csv`, termsUrl: 'https://provider.example/terms',
+    retrievedAt: '2025-01-11T02:03:04.000Z', symbol, exchange: 'NASDAQ',
+    timezone: 'America/New_York', timeframe, adjustmentPolicy,
+    checksum: { algorithm: 'sha256', value: crypto.createHash('sha256').update(csvText).digest('hex') },
+    rowCount: csvText.trim().split(/\r?\n/).length - 1,
+    localResearchUsePermitted: true, localStoragePermitted: true,
+    redistributionPolicy: 'restricted', importWarnings: ['Automated fixture, not external market data.'],
+    licenseNotes: 'Exercises provenance plumbing only.'
+  };
+}
+
+async function importCsv({ csvText, symbol = 'TEST', timeframe, startDate, endDate, name, provenanceManifest = null }) {
   const previewResponse = await post('/api/datasets/preview', {
     providerId: 'csv-import', symbol, timeframe, startDate, endDate,
     timezone: 'America/New_York', session: 'us-equities-core',
-    adjustmentStatus: 'raw', csvText
+    adjustmentStatus: 'raw', csvText, ...(provenanceManifest ? { provenanceManifest } : {})
   });
   assert.equal(previewResponse.response.status, 200, JSON.stringify(previewResponse.payload));
   const preview = previewResponse.payload.data.preview;
@@ -69,9 +87,10 @@ async function waitForExperiment(id) {
 }
 
 test('daily/minute ingestion, explicit research, mutation diagnostics, and immutable reproduction work end to end', async () => {
+  const dailyCsv = dailyCsvFixture();
   const daily = await importCsv({
-    csvText: dailyCsvFixture(), timeframe: '1d',
-    startDate: '2025-01-06', endDate: '2025-01-10', name: 'E2E daily CSV'
+    csvText: dailyCsv, timeframe: '1d', provenanceManifest: fixtureManifest(dailyCsv),
+    startDate: '2025-01-06', endDate: '2025-01-10', name: 'E2E daily CSV with manifest'
   });
   assert.equal(daily.preview.quality.coverage.expectedBars, 4);
   assert.equal(daily.preview.quality.coverage.observedBars, 4);
@@ -79,6 +98,7 @@ test('daily/minute ingestion, explicit research, mutation diagnostics, and immut
   assert.equal(daily.preview.quality.coverage.closedMarketPeriods.some(item => item.date === '2025-01-09'), true);
   assert.equal(daily.dataset.sourceBadge, 'CSV import');
   assert.equal(daily.dataset.currentSnapshot.hash.length, 64);
+  assert.equal(daily.dataset.providerMetadata.provenanceManifest.sourceName, 'E2E authorized export fixture');
 
   const minute = await importCsv({
     csvText: minuteCsvFixture(), timeframe: '1m',
@@ -131,14 +151,16 @@ test('daily/minute ingestion, explicit research, mutation diagnostics, and immut
   assert.equal(evaluationPage.payload.data.page.items.length, 2);
   assert.equal(evaluationPage.payload.data.page.items.every(item => !Object.hasOwn(item, 'histories') && !Object.hasOwn(item, 'fills')), true);
 
+  const refreshedCsv = dailyCsvFixture({ startPrice: 200 });
   const refreshPreview = await post(`/api/datasets/${daily.dataset.id}/refresh/preview`, {
     startDate: '2025-01-06', endDate: '2025-01-10', adjustmentStatus: 'raw',
-    csvText: dailyCsvFixture({ startPrice: 200 })
+    csvText: refreshedCsv, provenanceManifest: fixtureManifest(refreshedCsv)
   });
   assert.equal(refreshPreview.payload.data.preview.canPersist, true);
   const refreshed = await post(`/api/datasets/${daily.dataset.id}/refresh`, { previewId: refreshPreview.payload.data.preview.id });
   assert.equal(refreshed.response.status, 201);
   assert.equal(refreshed.payload.data.dataset.revisionCount, 2);
+  assert.equal(refreshed.payload.data.dataset.providerMetadata.provenanceManifest.checksum.value, crypto.createHash('sha256').update(refreshedCsv).digest('hex'));
   assert.notEqual(refreshed.payload.data.dataset.currentSnapshot.hash, daily.dataset.currentSnapshot.hash);
   const verification = await post(`/api/datasets/${daily.dataset.id}/snapshots/${daily.dataset.currentSnapshot.id}/verify`, {});
   assert.equal(verification.payload.data.verification.matches, false);

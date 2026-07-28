@@ -229,7 +229,8 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         providerKind: snapshot.providerKind || null,
         adjustmentStatus: snapshot.adjustmentStatus || null,
         datasetIdentity: snapshot.datasetIdentity || null,
-        retrievedAt: snapshot.retrievedAt || null
+        retrievedAt: snapshot.retrievedAt || null,
+        providerMetadata: snapshot.providerMetadata || null
       } : null,
       qualityReport: snapshot.qualityReport || null,
       ...(includeBars ? { bars: snapshot.bars } : {})
@@ -248,7 +249,8 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
         adjustmentStatus: row.adjustment_status || null,
         datasetIdentity: row.dataset_identity || null,
         retrievedAt: row.retrieved_at || null,
-        qualityReport: parseJson(row.quality_report_json, null)
+        qualityReport: parseJson(row.quality_report_json, null),
+        providerMetadata: parseJson(row.provider_metadata_json, null)
       }, options);
     } catch (error) {
       throw new ServiceError(500, error.code || 'MARKET_DATA_SNAPSHOT_INTEGRITY_FAILED', error.message);

@@ -23,6 +23,8 @@ const { MarketDataProviderRegistry } = require('./marketDataProvider');
 const { createCsvMarketDataProvider } = require('./csvMarketDataProvider');
 const { createDemoMarketDataProvider } = require('./demoMarketDataProvider');
 const { createTiingoMarketDataProvider } = require('./tiingoMarketDataProvider');
+const { createTiingoCacheService } = require('./tiingoCacheService');
+const { applyTiingoCacheSchema } = require('./tiingoCacheSchema');
 const { createMarketDatasetService } = require('./marketDatasetService');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
@@ -31,6 +33,7 @@ const app = express();
 const PORT = normalizePort(process.env.PORT, 3002);
 const HOST = process.env.HOST || '127.0.0.1';
 const TIINGO_API_KEY = process.env.TIINGO_API_KEY;
+const TIINGO_SCHEDULER_ENABLED = String(process.env.TIINGO_SCHEDULER_ENABLED || '').trim().toLowerCase() === 'true';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
 const TICK_INTERVAL = 1000;
 const SCHEDULE_INTERVAL_MS = 60 * 60 * 1000;
@@ -73,6 +76,7 @@ let backtestService = null;
 let experimentService = null;
 let marketDataProviderRegistry = null;
 let marketDatasetService = null;
+let tiingoCacheService = null;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -457,7 +461,12 @@ function refreshDemoPriceDataIfNeeded({ silent = false } = {}) {
   return rows.length;
 }
 
-async function initDB({ silent = false } = {}) {
+async function initDB({
+  silent = false,
+  tiingoFetchImpl = fetch,
+  tiingoApiKey = () => TIINGO_API_KEY,
+  tiingoNow = () => new Date()
+} = {}) {
   if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
   const SQL = await initSqlJs();
   db = fs.existsSync(dbPath)
@@ -549,6 +558,7 @@ async function initDB({ silent = false } = {}) {
   }
 
   applyBacktestSchema(db);
+  applyTiingoCacheSchema(db);
 
   db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_symbol ON price_cache(symbol)');
   db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_date ON price_cache(date)');
@@ -567,10 +577,20 @@ async function initDB({ silent = false } = {}) {
     write: withTransaction,
     loadMarketBars: normalizedMarketBars
   });
+  tiingoCacheService = createTiingoCacheService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    fetchImpl: tiingoFetchImpl,
+    apiKey: tiingoApiKey,
+    now: tiingoNow,
+    schedulerEnabled: TIINGO_SCHEDULER_ENABLED
+  });
   marketDataProviderRegistry = new MarketDataProviderRegistry([
     createDemoMarketDataProvider(),
     createCsvMarketDataProvider(),
-    createTiingoMarketDataProvider({ fetchImpl: fetch, apiKey: () => TIINGO_API_KEY })
+    createTiingoMarketDataProvider({ cacheService: tiingoCacheService })
   ]);
   marketDatasetService = createMarketDatasetService({
     queryAll,
@@ -609,12 +629,18 @@ function getMarketDatasetService() {
   return marketDatasetService;
 }
 
+function getTiingoCacheService() {
+  if (!tiingoCacheService) throw new Error('Database has not been initialized');
+  return tiingoCacheService;
+}
+
 function closeDatabase() {
   if (!db) return;
   experimentService?.stop().catch(() => {});
   experimentService = null;
   marketDatasetService = null;
   marketDataProviderRegistry = null;
+  tiingoCacheService = null;
   saveDB();
   db.close();
   db = null;
@@ -1014,6 +1040,18 @@ function localSearchResults(query) {
       source: item.source
     });
   }
+  const tiingoSymbols = queryAll('SELECT DISTINCT symbol FROM tiingo_cache_bars ORDER BY symbol');
+  for (const item of tiingoSymbols) {
+    if (!String(item.symbol).includes(normalized)) continue;
+    const existing = results.find(result => result.symbol === item.symbol);
+    if (existing) {
+      existing.source = 'tiingo-cache';
+      existing.name = `${item.symbol} (Tiingo local cache)`;
+      existing.exchange = 'Cached';
+      continue;
+    }
+    results.push({ symbol: item.symbol, name: `${item.symbol} (Tiingo local cache)`, exchange: 'Cached', source: 'tiingo-cache' });
+  }
   return results.slice(0, 15);
 }
 
@@ -1023,43 +1061,12 @@ app.get('/api/stocks/search', async (req, res) => {
   if (query.length > 64) return res.status(400).json({ error: 'Search query is too long' });
 
   const localResults = localSearchResults(query);
-  if (!TIINGO_API_KEY) {
-    return res.json({
-      results: localResults,
-      source: 'local',
-      demo: localResults.some(result => result.source === 'DEMO'),
-      hint: 'Showing local cached and deterministic DEMO symbols.'
-    });
-  }
-
-  try {
-    const response = await fetch(
-      `https://api.tiingo.com/tiingo/utilities/search?query=${encodeURIComponent(query)}&limit=15`,
-      { headers: { Authorization: `Token ${TIINGO_API_KEY}` } }
-    );
-    if (!response.ok) throw new Error(`Tiingo search returned ${response.status}`);
-    const remote = await response.json();
-    const merged = [
-      ...localResults,
-      ...remote.map(item => ({
-        symbol: item.ticker,
-        name: item.name,
-        exchange: item.exchangeCode,
-        source: 'tiingo'
-      }))
-    ].filter((item, index, all) =>
-      item.symbol && all.findIndex(candidate => candidate.symbol === item.symbol) === index
-    ).slice(0, 15);
-    res.json({ results: merged, source: 'tiingo+local' });
-  } catch (error) {
-    console.warn('Ticker search fell back to local data:', error.message);
-    res.json({
-      results: localResults,
-      source: 'local-fallback',
-      demo: localResults.some(result => result.source === 'DEMO'),
-      hint: 'The remote search was unavailable; showing local cached and DEMO symbols.'
-    });
-  }
+  return res.json({
+    results: localResults,
+    source: 'local-only',
+    demo: localResults.some(result => result.source === 'DEMO'),
+    hint: 'Ticker search is local-only so it never consumes Tiingo quota. Sync a symbol explicitly from Datasets.'
+  });
 });
 
 app.get('/api/stocks/:symbol/history', (req, res, next) => {
@@ -1373,6 +1380,64 @@ app.get('/api/market-data/providers', (req, res, next) => {
       version: 1,
       data: { capabilities: getMarketDatasetService().capabilities() }
     });
+  } catch (error) { next(error); }
+});
+
+app.get(['/api/tiingo/status', '/api/tiingo/cache/status'], (req, res, next) => {
+  try {
+    res.json({ contract: 'TiingoStatusResponse', version: 1, data: { status: getTiingoCacheService().cacheStatus() } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/tiingo/budget/status', (req, res, next) => {
+  try {
+    res.json({ contract: 'TiingoBudgetStatusResponse', version: 1, data: { budget: getTiingoCacheService().budgetStatus() } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/tiingo/cache/symbols', (req, res, next) => {
+  try {
+    const status = getTiingoCacheService().cacheStatus();
+    res.json({ contract: 'TiingoCachedSymbolListResponse', version: 1, data: { symbols: status.cachedSymbols, lastCompletedSession: status.lastCompletedSession } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/tiingo/estimate', (req, res, next) => {
+  try {
+    const estimate = getTiingoCacheService().estimate(req.body || {});
+    res.json({ contract: 'TiingoIngestionEstimateResponse', version: 1, data: { estimate } });
+  } catch (error) { next(error); }
+});
+
+async function syncTiingo(req, res, next, forcedMode = null) {
+  try {
+    const input = { ...(req.body || {}), ...(forcedMode ? { cacheMode: forcedMode } : {}) };
+    const estimate = getTiingoCacheService().estimate(input);
+    const result = await getMarketDatasetService().syncTiingoDataset(input);
+    res.status(result.dataset ? 201 : 422).json({
+      contract: 'TiingoDatasetSyncResponse',
+      version: 1,
+      data: { estimate, ...result }
+    });
+  } catch (error) { next(error); }
+}
+
+app.post('/api/tiingo/sync', (req, res, next) => syncTiingo(req, res, next));
+app.post('/api/tiingo/ingest/cache-first', (req, res, next) => syncTiingo(req, res, next, 'cache-first'));
+app.post('/api/tiingo/refresh-tail', (req, res, next) => syncTiingo(req, res, next, 'refresh-tail'));
+app.post('/api/tiingo/force-revalidate', (req, res, next) => syncTiingo(req, res, next, 'force-revalidate'));
+
+app.post('/api/tiingo/cache/verify', (req, res, next) => {
+  try {
+    const verification = getTiingoCacheService().verifyCache(req.body?.symbol || null);
+    res.json({ contract: 'TiingoCacheVerificationResponse', version: 1, data: { verification } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/tiingo/acquisition-report', (req, res, next) => {
+  try {
+    const report = getTiingoCacheService().acquisitionReport({ limit: req.query.limit });
+    res.json({ contract: 'TiingoAcquisitionReportResponse', version: 1, data: { report } });
   } catch (error) { next(error); }
 });
 
@@ -1711,8 +1776,8 @@ async function fetchLatestDataFromTiingo(symbol) {
   }
 
   try {
-    const endDate = isoDate(new Date());
-    const startDate = addDays(endDate, -7);
+    const endDate = getTiingoCacheService().lastCompletedSession();
+    const startDate = addDays(endDate, -14);
     const ingestion = await marketDataProviderRegistry.ingest('tiingo-eod', {
       symbol,
       timeframe: '1d',
@@ -1720,7 +1785,9 @@ async function fetchLatestDataFromTiingo(symbol) {
       endDate,
       timezone: 'America/New_York',
       session: 'us-equities-core',
-      adjustmentStatus: 'raw'
+      adjustmentStatus: 'raw',
+      cacheMode: 'refresh-tail',
+      tailSessions: 5
     });
     if (!ingestion.bars.length) return { inserted: 0, rateLimited: false };
 
@@ -1792,6 +1859,10 @@ async function runScheduledUpdate() {
 }
 
 function startScheduler() {
+  if (!TIINGO_SCHEDULER_ENABLED) {
+    console.log('[Scheduler] Tiingo updates are OFF by default; set TIINGO_SCHEDULER_ENABLED=true to opt in.');
+    return;
+  }
   if (!TIINGO_API_KEY) {
     console.log('[Scheduler] Disabled because TIINGO_API_KEY is not set; DEMO data remains available.');
     return;
@@ -1899,6 +1970,7 @@ module.exports = {
   getBacktestService,
   getExperimentService,
   getMarketDatasetService,
+  getTiingoCacheService,
   initDB,
   startServer
 };

@@ -18,6 +18,8 @@ let msftSnapshotId;
 test.before(async () => {
   temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trading-backtest-api-'));
   process.env.TRADING_DB_PATH = path.join(temporaryDirectory, 'test.db');
+  process.env.TIINGO_API_KEY = '';
+  process.env.TIINGO_SCHEDULER_ENABLED = 'false';
   let getBacktestService;
   ({ app: api, closeDatabase, initDB: initialize, getBacktestService } = require('./index'));
   await initialize({ silent: true });

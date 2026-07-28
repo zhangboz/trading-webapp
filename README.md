@@ -22,7 +22,8 @@ On macOS or Linux, use `cp .env.example .env` for the first command. One root
 The defaults work without API keys. Add keys to `.env` only when you want the
 external market-data integrations:
 
-- `TIINGO_API_KEY` is used for ticker search and historical data refreshes.
+- `TIINGO_API_KEY` is used only for explicit historical-data refreshes; ticker
+  search remains local-only.
 - `FINNHUB_API_KEY` is used for live quotes when available.
 
 Never commit `.env`; it is ignored by Git.
@@ -40,19 +41,45 @@ snapshot, backtest, and experiment retains its source category. A configured
 provider never changes a demo dataset into real data; it creates a separately
 identified provider dataset.
 
-## Market Data Foundation v4
+## Tiingo Free-Tier Historical Data and Local Cache v6
 
 Open **Strategy workbench → Datasets** to inspect or create historical inputs.
-The catalog distinguishes three source classes:
+The catalog and research result pages distinguish four source classes:
 
-- **Demo**: deterministic synthetic daily bars. These are never described as
+- **Synthetic demo**: deterministic synthetic daily bars. These are never described as
   observed, raw, or adjusted real prices.
 - **CSV import**: user-supplied daily or one-minute OHLCV with an explicit
-  `raw` or `provider-adjusted` declaration. The app does not calculate an
-  adjustment.
-- **Real provider**: optional Tiingo end-of-day data fetched only when
-  `TIINGO_API_KEY` is configured. Raw and Tiingo-adjusted fields remain
-  separate and the key is sent only in the authorization header.
+  `raw` or `provider-adjusted` declaration. CSV describes the transport, not
+  whether the upstream source is genuine or licensed. An optional versioned
+  provenance manifest records and cross-checks source, terms, rights,
+  adjustment policy, checksum, and row count.
+- **Public external / real historical**: Tiingo end-of-day data acquired only
+  through the durable cache and app-local budget controller. Raw and
+  Tiingo-adjusted fields share one download, and the key is sent only in the
+  outbound authorization header.
+- **Legacy / unknown**: older backtests or experiments without positive dataset
+  provenance. Missing metadata never defaults to a real-provider label.
+
+The v5 source audit found no current source that simultaneously offers
+anonymous no-key access, clear local-use/storage rights, documented US daily
+OHLCV, and reliable adjustment semantics. No external bars were downloaded or
+relabeled to force a success result. See the complete
+[free market-data source audit](docs/free-market-data-source-audit.md), including
+the ranked Tiingo, Alpha Vantage, and Nasdaq Data Link authorization options.
+
+The user-authorized Tiingo Starter integration now has genuine provider-adjusted
+daily datasets for SPY, QQQ, IWM, AAPL, MSFT, NVDA, AMZN, and GOOGL from
+2010-01-04 through 2026-07-17. The bounded bootstrap used eight HTTP requests
+and 8,520,144 response bytes. Automatic scheduling is off unless
+`TIINGO_SCHEDULER_ENABLED=true` is explicitly set. Ticker search is local-only.
+Contained requests, backtests, experiments, reports, and reproductions use the
+durable cache or immutable snapshots and make zero Tiingo requests.
+
+The cache modes, local 40/hour, 800/day, 400-symbol/month, and 750 MiB/month
+guards, API/CLI commands, 429 behavior, and limitations are documented in
+[Tiingo Free-Tier Historical Data and Local Cache v6](docs/tiingo-free-tier-cache-v6.md).
+The exact sanitized acquisition and research evidence is in the
+[v6 bootstrap report](docs/tiingo-bootstrap-v6-report.md).
 
 Every ingestion is previewed through a versioned provider adapter, pinned
 US-equity session calendar, and quality pipeline before persistence. Invalid

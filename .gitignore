@@ -8,6 +8,7 @@ node_modules/
 *.db
 *.sqlite
 *.sqlite3
+data/market-data/
 
 # Build
 dist/

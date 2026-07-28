@@ -22,7 +22,7 @@ test('experiment CLI previews, runs, reports, verifies, reproduces, and compares
   const databasePath = path.join(directory, 'test.db');
   const script = path.join(__dirname, 'experiment-cli.js');
   const datasetScript = path.join(__dirname, 'dataset-cli.js');
-  const env = { ...process.env, TRADING_DB_PATH: databasePath };
+  const env = { ...process.env, TRADING_DB_PATH: databasePath, TIINGO_API_KEY: '', TIINGO_SCHEDULER_ENABLED: 'false' };
   const invoke = args => childProcess.execFileSync(process.execPath, [script, ...args], {
     env, cwd: path.join(__dirname, '..'), encoding: 'utf8', timeout: 30000
   }).trim();

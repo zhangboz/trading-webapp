@@ -317,4 +317,29 @@ export async function persistDatasetRefresh(datasetId, previewId, name) {
   return response.data.dataset
 }
 
+export async function getTiingoStatus() {
+  const response = await request('/tiingo/status')
+  return response.data.status
+}
+
+export async function estimateTiingoIngestion(input) {
+  const response = await request('/tiingo/estimate', { method: 'POST', body: JSON.stringify(input) })
+  return response.data.estimate
+}
+
+export async function syncTiingoDataset(input) {
+  const response = await request('/tiingo/sync', { method: 'POST', body: JSON.stringify(input) })
+  return response.data
+}
+
+export async function verifyTiingoCache(symbol = '') {
+  const response = await request('/tiingo/cache/verify', { method: 'POST', body: JSON.stringify({ symbol: symbol || null }) })
+  return response.data.verification
+}
+
+export async function getTiingoAcquisitionReport(limit = 500) {
+  const response = await request(`/tiingo/acquisition-report?limit=${encodeURIComponent(limit)}`)
+  return response.data.report
+}
+
 export { normalizePortfolio }

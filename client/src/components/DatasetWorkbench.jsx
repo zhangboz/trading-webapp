@@ -4,14 +4,18 @@ import {
   getDataset,
   getDatasetQuality,
   getMarketDataProviderCapabilities,
+  getTiingoStatus,
   importDatasetPreview,
   listDatasets,
   listDatasetSnapshots,
   persistDatasetRefresh,
   previewDataset,
   previewDatasetRefresh,
+  estimateTiingoIngestion,
+  syncTiingoDataset,
   verifyDatasetSnapshot
 } from '../services/api'
+import { normalizeSourceKind, sourceBadgeLabel } from '../utils/sourceProvenance'
 
 function dateTime(value) {
   if (!value) return 'Not recorded'
@@ -26,9 +30,31 @@ function percent(value) {
   return value == null ? 'n/a' : `${(Number(value) * 100).toFixed(2)}%`
 }
 
+const provenanceManifestTemplate = {
+  contract: 'MarketDataProvenanceManifest',
+  version: 1,
+  sourceName: 'Provider or archive name',
+  homepageUrl: 'https://provider.example/',
+  sourceUrl: 'https://provider.example/export-location',
+  termsUrl: 'https://provider.example/terms',
+  retrievedAt: '2026-07-19T00:00:00.000Z',
+  symbol: 'AAPL',
+  exchange: 'NASDAQ',
+  timezone: 'America/New_York',
+  timeframe: '1d',
+  adjustmentPolicy: 'raw',
+  checksum: { algorithm: 'sha256', value: 'replace-with-64-lowercase-hex-characters' },
+  rowCount: 1,
+  localResearchUsePermitted: true,
+  localStoragePermitted: true,
+  redistributionPolicy: 'restricted',
+  importWarnings: [],
+  licenseNotes: 'Record the permission or license basis; do not paste credentials.'
+}
+
 function SourceBadge({ kind }) {
-  const label = kind === 'demo' ? 'DEMO · SYNTHETIC' : kind === 'csv' ? 'CSV IMPORT' : 'REAL PROVIDER'
-  return <span className={`dataset-source-badge dataset-source-${kind}`}>{label}</span>
+  const normalizedKind = normalizeSourceKind(kind)
+  return <span className={`dataset-source-badge dataset-source-${normalizedKind}`}>{sourceBadgeLabel(normalizedKind)}</span>
 }
 
 function DatasetIdentity({ dataset, compact = false }) {
@@ -86,6 +112,12 @@ function PreviewCard({ preview, onPersist, busy, persistLabel = 'Persist immutab
       <SourceBadge kind={preview.provider.kind} />
     </div>
     {preview.provider.kind === 'demo' && <div className="dataset-demo-wall">SYNTHETIC DEMO DATA — NOT REAL PRICES</div>}
+    {preview.metadata.provenanceManifest && <div className="dataset-manifest-proof">
+      <strong>Provenance manifest verified</strong>
+      <span>{preview.metadata.provenanceManifest.sourceName} · source retrieved {dateTime(preview.metadata.provenanceManifest.retrievedAt)}</span>
+      <a href={preview.metadata.provenanceManifest.termsUrl} target="_blank" rel="noreferrer">Recorded terms / license</a>
+      <code>{preview.metadata.provenanceManifestHash}</code>
+    </div>}
     <div className="dataset-preview-grid">
       <div><span>Available</span><strong>{preview.availableRange.barCount.toLocaleString()} bars</strong></div>
       <div><span>Expected / missing</span><strong>{preview.quality.coverage.expectedBars.toLocaleString()} / {preview.quality.coverage.missingBars.toLocaleString()}</strong></div>
@@ -105,7 +137,7 @@ function IngestionForm({ capabilities, onPersisted }) {
   const [form, setForm] = useState({
     providerId: 'csv-import', name: '', symbol: 'TEST', timeframe: '1d',
     startDate: '2025-01-06', endDate: '2025-01-10', adjustmentStatus: 'raw',
-    csvText: '', fileName: ''
+    csvText: '', fileName: '', provenanceManifest: null, manifestFileName: ''
   })
   const [preview, setPreview] = useState(null)
   const [busy, setBusy] = useState('')
@@ -120,7 +152,7 @@ function IngestionForm({ capabilities, onPersisted }) {
       timeframe: next?.timeframes?.[0] || '1d',
       adjustmentStatus: next?.adjustmentStatuses?.[0] || 'raw',
       symbol: next?.availableSymbols?.[0] || previous.symbol,
-      csvText: '', fileName: ''
+      csvText: '', fileName: '', provenanceManifest: null, manifestFileName: ''
     }))
     setPreview(null)
   }
@@ -134,6 +166,16 @@ function IngestionForm({ capabilities, onPersisted }) {
     } catch (fileError) { setError(fileError.message) }
   }
 
+  const readManifestFile = async file => {
+    if (!file) return
+    try {
+      const provenanceManifest = JSON.parse(await file.text())
+      setForm(previous => ({ ...previous, provenanceManifest, manifestFileName: file.name }))
+      setPreview(null)
+      setError(null)
+    } catch (fileError) { setError(`Provenance manifest: ${fileError.message}`) }
+  }
+
   const buildInput = () => ({
     symbol: form.symbol,
     timeframe: form.timeframe,
@@ -142,7 +184,10 @@ function IngestionForm({ capabilities, onPersisted }) {
     adjustmentStatus: form.adjustmentStatus,
     timezone: 'America/New_York',
     session: 'us-equities-core',
-    ...(form.providerId === 'csv-import' ? { csvText: form.csvText } : {})
+    ...(form.providerId === 'csv-import' ? {
+      csvText: form.csvText,
+      ...(form.provenanceManifest ? { provenanceManifest: form.provenanceManifest } : {})
+    } : {})
   })
 
   const validate = async () => {
@@ -175,8 +220,17 @@ function IngestionForm({ capabilities, onPersisted }) {
       <label><span>Requested start</span><input type="date" value={form.startDate} onChange={event => { setForm(previous => ({ ...previous, startDate: event.target.value })); setPreview(null) }} /></label>
       <label><span>Requested end</span><input type="date" value={form.endDate} onChange={event => { setForm(previous => ({ ...previous, endDate: event.target.value })); setPreview(null) }} /></label>
       <label><span>Adjustment declaration</span><select value={form.adjustmentStatus} onChange={event => { setForm(previous => ({ ...previous, adjustmentStatus: event.target.value })); setPreview(null) }}>{provider?.adjustmentStatuses?.map(item => <option key={item}>{item}</option>)}</select></label>
-      {form.providerId === 'csv-import' && <label className="dataset-file-field"><span>CSV file · max 5 MiB</span><input type="file" accept=".csv,text/csv" onChange={event => readFile(event.target.files?.[0])} /><small>{form.fileName || 'Daily: date; minute: ISO timestamp with Z or UTC offset.'}</small></label>}
+      {form.providerId === 'csv-import' && <>
+        <label className="dataset-file-field"><span>CSV file · max 5 MiB</span><input type="file" accept=".csv,text/csv" onChange={event => readFile(event.target.files?.[0])} /><small>{form.fileName || 'Daily: date; minute: ISO timestamp with Z or UTC offset.'}</small></label>
+        <label className="dataset-file-field"><span>Provenance manifest · optional JSON</span><input type="file" accept=".json,application/json" onChange={event => readManifestFile(event.target.files?.[0])} /><small>{form.manifestFileName || 'Adds source, terms, rights, adjustment, checksum, and row-count evidence.'}</small></label>
+      </>}
     </div>
+    {form.providerId === 'csv-import' && <section className="dataset-import-guidance" aria-labelledby="licensed-import-title">
+      <div><p className="card-title">Bring your own authorized export</p><h3 id="licensed-import-title">Import external CSV without losing provenance</h3></div>
+      <ol><li>Obtain the CSV yourself under terms that permit local research and storage.</li><li>Create the versioned JSON manifest and calculate SHA-256 over the exact CSV bytes.</li><li>Upload both files; the server cross-checks identity, adjustment policy, checksum, and row count before preview.</li></ol>
+      <p>CSV IMPORT is a transport label, not proof that the bars are licensed or genuine. Credentials must never be placed in either file.</p>
+      <details><summary>Provenance manifest v1 template</summary><pre>{JSON.stringify(provenanceManifestTemplate, null, 2)}</pre></details>
+    </section>}
     {provider?.kind === 'demo' && <div className="dataset-demo-wall">SYNTHETIC DEMO DATA — NOT REAL PRICES</div>}
     {provider && !provider.configured && <div className="inline-notice">{provider.label} requires {provider.environmentVariable}. Credentials are never returned, persisted, or logged.</div>}
     <button type="button" onClick={validate} disabled={Boolean(busy) || !provider?.configured || (form.providerId === 'csv-import' && !form.csvText)}>{busy === 'preview' ? 'Validating…' : 'Preview and validate'}</button>
@@ -185,13 +239,13 @@ function IngestionForm({ capabilities, onPersisted }) {
 }
 
 function RefreshForm({ dataset, onRefreshed }) {
-  const [form, setForm] = useState({ startDate: dataset.requestedRange.startDate, endDate: dataset.requestedRange.endDate, adjustmentStatus: dataset.adjustmentStatus, csvText: '', fileName: '' })
+  const [form, setForm] = useState({ startDate: dataset.requestedRange.startDate, endDate: dataset.requestedRange.endDate, adjustmentStatus: dataset.adjustmentStatus, csvText: '', fileName: '', provenanceManifest: null, manifestFileName: '' })
   const [preview, setPreview] = useState(null)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState(null)
 
   useEffect(() => {
-    setForm({ startDate: dataset.requestedRange.startDate, endDate: dataset.requestedRange.endDate, adjustmentStatus: dataset.adjustmentStatus, csvText: '', fileName: '' })
+    setForm({ startDate: dataset.requestedRange.startDate, endDate: dataset.requestedRange.endDate, adjustmentStatus: dataset.adjustmentStatus, csvText: '', fileName: '', provenanceManifest: null, manifestFileName: '' })
     setPreview(null)
   }, [dataset.id, dataset.requestedRange.startDate, dataset.requestedRange.endDate, dataset.adjustmentStatus])
 
@@ -200,7 +254,10 @@ function RefreshForm({ dataset, onRefreshed }) {
     setError(null)
     try { setPreview(await previewDatasetRefresh(dataset.id, {
       startDate: form.startDate, endDate: form.endDate, adjustmentStatus: form.adjustmentStatus,
-      ...(dataset.provider.kind === 'csv' ? { csvText: form.csvText } : {})
+      ...(dataset.provider.kind === 'csv' ? {
+        csvText: form.csvText,
+        ...(form.provenanceManifest ? { provenanceManifest: form.provenanceManifest } : {})
+      } : {})
     })) } catch (requestError) { setError(requestError.message) } finally { setBusy('') }
   }
   const persist = async () => {
@@ -218,7 +275,10 @@ function RefreshForm({ dataset, onRefreshed }) {
       <label><span>Requested start</span><input type="date" value={form.startDate} onChange={event => setForm(previous => ({ ...previous, startDate: event.target.value }))} /></label>
       <label><span>Requested end</span><input type="date" value={form.endDate} onChange={event => setForm(previous => ({ ...previous, endDate: event.target.value }))} /></label>
       <label><span>Adjustment</span><input value={form.adjustmentStatus} readOnly /></label>
-      {dataset.provider.kind === 'csv' && <label className="dataset-file-field"><span>Replacement CSV source</span><input type="file" accept=".csv,text/csv" onChange={async event => { const file = event.target.files?.[0]; if (file) { const csvText = await file.text(); setForm(previous => ({ ...previous, csvText, fileName: file.name })) } }} /><small>{form.fileName || 'Required for CSV refresh.'}</small></label>}
+      {dataset.provider.kind === 'csv' && <>
+        <label className="dataset-file-field"><span>Replacement CSV source</span><input type="file" accept=".csv,text/csv" onChange={async event => { const file = event.target.files?.[0]; if (file) { const csvText = await file.text(); setForm(previous => ({ ...previous, csvText, fileName: file.name })) } }} /><small>{form.fileName || 'Required for CSV refresh.'}</small></label>
+        <label className="dataset-file-field"><span>Replacement provenance manifest</span><input type="file" accept=".json,application/json" onChange={async event => { const file = event.target.files?.[0]; if (!file) return; try { const provenanceManifest = JSON.parse(await file.text()); setForm(previous => ({ ...previous, provenanceManifest, manifestFileName: file.name })); setError(null) } catch (fileError) { setError(`Provenance manifest: ${fileError.message}`) } }} /><small>{form.manifestFileName || 'Recommended when the replacement is a provider export.'}</small></label>
+      </>}
     </div>
     <button type="button" disabled={Boolean(busy) || (dataset.provider.kind === 'csv' && !form.csvText)} onClick={validate}>{busy === 'preview' ? 'Validating…' : 'Preview refresh'}</button>
     <PreviewCard preview={preview} onPersist={persist} busy={busy === 'persist'} persistLabel="Persist new immutable revision" />
@@ -257,6 +317,7 @@ function DatasetDetail({ datasetId, navigate, onChanged }) {
 
   if (error && !dataset) return <div className="error-message">{error}</div>
   if (!dataset) return <div className="card workbench-loading">Loading dataset evidence…</div>
+  const provenanceManifest = dataset.providerMetadata?.provenanceManifest
   return <div className="dataset-detail-stack">
     <button type="button" className="back-link" onClick={() => navigate({ page: 'datasets' })}>← All datasets</button>
     {error && <div className="error-message">{error}</div>}
@@ -275,6 +336,7 @@ function DatasetDetail({ datasetId, navigate, onChanged }) {
       <div className="dataset-snapshot-list">{snapshots.map(item => <article key={item.id}>
         <div><strong>Revision {item.revision}</strong><span>{dateTime(item.retrievedAt)}</span></div>
         <code>{item.snapshot.id}</code><code>{item.snapshot.hash}</code>
+        {item.providerMetadata?.cache && <span>Cache {item.providerMetadata.cache.status} · {item.providerMetadata.cache.upstreamRequestCount} upstream call(s) · changes {JSON.stringify(item.providerMetadata.cache.changeEvidence)}</span>}
         <span>{item.availableRange.barCount.toLocaleString()} bars · quality {item.quality.status}</span>
         <button type="button" disabled={Boolean(busy)} onClick={() => verify(item.snapshot.id)}>{busy === item.snapshot.id ? 'Verifying…' : 'Verify against current revision'}</button>
       </article>)}</div>
@@ -284,9 +346,88 @@ function DatasetDetail({ datasetId, navigate, onChanged }) {
       </div>}
     </section>
 
-    <section className="card dataset-provenance"><h2>Provenance and retrieval record</h2><dl><div><dt>Requested range</dt><dd>{dataset.requestedRange.startDate} → {dataset.requestedRange.endDate}</dd></div><div><dt>Available range</dt><dd>{dataset.availableRange.firstTimestamp} → {dataset.availableRange.lastTimestamp}</dd></div><div><dt>Timezone/session</dt><dd>{dataset.timezone} · {dataset.session}</dd></div><div><dt>Adjustment</dt><dd>{dataset.adjustmentStatus}</dd></div><div><dt>Raw payload hash</dt><dd><code>{dataset.rawPayloadHash}</code></dd></div></dl><details><summary>Provider metadata</summary><pre>{JSON.stringify(dataset.providerMetadata, null, 2)}</pre></details></section>
+    <section className="card dataset-provenance"><h2>Provenance and retrieval record</h2><dl><div><dt>Requested range</dt><dd>{dataset.requestedRange.startDate} → {dataset.requestedRange.endDate}</dd></div><div><dt>Available range</dt><dd>{dataset.availableRange.firstTimestamp} → {dataset.availableRange.lastTimestamp}</dd></div><div><dt>Timezone/session</dt><dd>{dataset.timezone} · {dataset.session}</dd></div><div><dt>Adjustment</dt><dd>{dataset.adjustmentStatus}</dd></div><div><dt>Raw payload hash</dt><dd><code>{dataset.rawPayloadHash}</code></dd></div></dl>{provenanceManifest && <div className="dataset-manifest-proof"><strong>{provenanceManifest.sourceName}</strong><a href={provenanceManifest.termsUrl} target="_blank" rel="noreferrer">Recorded terms / license</a><span>Source retrieval: {dateTime(provenanceManifest.retrievedAt)} · {provenanceManifest.exchange || 'exchange not declared'}</span><span>Redistribution: {provenanceManifest.redistributionPolicy}</span><code>{dataset.providerMetadata.provenanceManifestHash}</code></div>}<details><summary>Provider metadata</summary><pre>{JSON.stringify(dataset.providerMetadata, null, 2)}</pre></details></section>
+    {dataset.provider.id === 'tiingo-eod' && <section className="card dataset-tiingo-proof"><p className="card-title">Local acquisition evidence</p><h2>Tiingo cache → immutable revision</h2><div className="dataset-manifest-proof"><strong>{dataset.providerMetadata?.cache?.status || 'cache status unavailable'}</strong><span>{dataset.providerMetadata?.cache?.upstreamRequestCount || 0} upstream request(s) for this revision · {bytes(dataset.providerMetadata?.cache?.responseBytes)}</span><span>Adjustment: {dataset.adjustmentStatus} · retrieved {dateTime(dataset.retrievedAt)}</span><span>Coverage: {dataset.requestedRange.startDate} → {dataset.requestedRange.endDate}</span><code>{dataset.currentSnapshot.hash}</code></div><p>Research consumers read this immutable snapshot. They do not contact Tiingo.</p></section>}
     <RefreshForm dataset={dataset} onRefreshed={refreshed} />
   </div>
+}
+
+function bytes(value) {
+  const amount = Number(value || 0)
+  if (amount < 1024) return `${amount} B`
+  if (amount < 1024 * 1024) return `${(amount / 1024).toFixed(1)} KiB`
+  return `${(amount / (1024 * 1024)).toFixed(1)} MiB`
+}
+
+function TiingoCachePanel({ onSynced }) {
+  const [status, setStatus] = useState(null)
+  const [form, setForm] = useState({ symbol: 'SPY', startDate: '2010-01-01', endDate: '', adjustmentStatus: 'provider-adjusted', cacheMode: 'cache-first' })
+  const [estimate, setEstimate] = useState(null)
+  const [result, setResult] = useState(null)
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState(null)
+  const load = useCallback(async () => {
+    try {
+      const next = await getTiingoStatus()
+      setStatus(next)
+      setForm(previous => ({ ...previous, endDate: previous.endDate || next.lastCompletedSession }))
+      setError(null)
+      return next
+    } catch (requestError) { setError(requestError.message); return null }
+  }, [])
+  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    if (!form.symbol || !form.startDate || !form.endDate) return
+    let current = true
+    estimateTiingoIngestion(form)
+      .then(next => { if (current) { setEstimate(next); setError(null) } })
+      .catch(requestError => { if (current) { setEstimate(null); setError(requestError.message) } })
+    return () => { current = false }
+  }, [form])
+  const sync = async () => {
+    setBusy('sync'); setError(null); setResult(null)
+    try {
+      const next = await syncTiingoDataset(form)
+      setResult(next)
+      await load()
+      await onSynced?.(next.dataset)
+    } catch (requestError) { setError(requestError.message) } finally { setBusy('') }
+  }
+  const budget = status?.budget
+  const usage = budget?.usage
+  const canSync = estimate?.allowedByLocalBudget && (estimate.estimatedUpstreamRequests === 0 || status?.credentialConfigured)
+  return <section className="tiingo-cache-panel card" aria-labelledby="tiingo-cache-title">
+    <div className="section-heading-inline"><div><p className="card-title">Tiingo free-tier cache v6</p><h2 id="tiingo-cache-title">Download once. Research from immutable local snapshots.</h2></div><span className={`tiingo-config-state ${status?.credentialConfigured ? 'ready' : 'offline'}`}>{status?.credentialConfigured ? 'Starter configured · key hidden' : 'No network credential'}</span></div>
+    <p>Automatic scheduling is <strong>{status?.schedulerEnabled ? 'ENABLED' : 'OFF'}</strong>. Ticker search is local-only. Raw and provider-adjusted datasets reuse the same cached Tiingo response.</p>
+    {budget && <p className="tiingo-budget-note">{budget.note}</p>}
+    {error && <div className="error-message">{error}</div>}
+    {budget?.warnings?.map(warning => <div className="inline-notice" key={warning}>{warning}</div>)}
+    {usage && <div className="tiingo-usage-grid">
+      <div><span>Rolling hour</span><strong>{usage.rollingHourRequests.used} / {usage.rollingHourRequests.limit} calls</strong></div>
+      <div><span>UTC day</span><strong>{usage.dailyRequests.used} / {usage.dailyRequests.limit} calls</strong></div>
+      <div><span>UTC month</span><strong>{usage.monthlyUniqueSymbols.used} / {usage.monthlyUniqueSymbols.limit} symbols</strong></div>
+      <div><span>Monthly response data</span><strong>{bytes(usage.monthlyResponseBytes.used)} / 750 MiB</strong></div>
+    </div>}
+    <div className="tiingo-sync-form">
+      <label><span>Symbol</span><input value={form.symbol} maxLength="12" onChange={event => setForm(previous => ({ ...previous, symbol: event.target.value.toUpperCase() }))} /></label>
+      <label><span>From</span><input type="date" value={form.startDate} onChange={event => setForm(previous => ({ ...previous, startDate: event.target.value }))} /></label>
+      <label><span>Through completed session</span><input type="date" value={form.endDate} onChange={event => setForm(previous => ({ ...previous, endDate: event.target.value }))} /></label>
+      <label><span>Dataset view</span><select value={form.adjustmentStatus} onChange={event => setForm(previous => ({ ...previous, adjustmentStatus: event.target.value }))}><option value="provider-adjusted">Provider-adjusted</option><option value="raw">Raw Tiingo fields</option></select></label>
+      <label><span>Explicit cache mode</span><select value={form.cacheMode} onChange={event => setForm(previous => ({ ...previous, cacheMode: event.target.value }))}><option value="cache-only">cache-only · never network</option><option value="cache-first">cache-first · uncovered only</option><option value="refresh-tail">refresh-tail · newest sessions</option><option value="force-revalidate">force-revalidate · requested range</option></select></label>
+    </div>
+    {estimate && <div className={`tiingo-estimate ${estimate.allowedByLocalBudget ? 'allowed' : 'blocked'}`}>
+      <strong>Estimate: {estimate.estimatedUpstreamRequests} upstream call{estimate.estimatedUpstreamRequests === 1 ? '' : 's'} · {estimate.estimatedNewSymbols} new monthly symbol{estimate.estimatedNewSymbols === 1 ? '' : 's'}</strong>
+      <span>{estimate.fullyCovered ? 'Requested range is fully covered in the durable cache.' : `${estimate.cachedBarCount.toLocaleString()} cached bars; only listed uncovered intervals will use the network.`}</span>
+      {estimate.networkIntervals.map(interval => <code key={`${interval.startDate}-${interval.endDate}`}>{interval.startDate} → {interval.endDate}</code>)}
+      {estimate.blockingReasons.map(reason => <span key={reason}>Blocked: {reason}</span>)}
+    </div>}
+    <button type="button" onClick={sync} disabled={busy === 'sync' || !canSync}>{busy === 'sync' ? 'Syncing through guarded cache…' : 'Refresh from Tiingo'}</button>
+    {result?.dataset && <div className="tiingo-sync-result"><strong>{result.dataset.name}</strong><span>Revision {result.dataset.revisionCount} · snapshot {shortHash(result.dataset.currentSnapshot.hash)}</span><span>{result.preview.metadata.cache.status} · {result.preview.metadata.cache.upstreamRequestCount} network call(s) · {bytes(result.preview.metadata.cache.responseBytes)}</span>{result.revisionEvidence?.contentChanged && <span>Provider content changed; a new immutable revision was created.</span>}</div>}
+    <div className="tiingo-cache-symbols">
+      {status?.cachedSymbols?.map(item => <article key={item.symbol}><strong>{item.symbol}</strong><span>{item.barCount.toLocaleString()} complete daily bars</span><span>{item.firstSession || 'empty'} → {item.lastSession || 'empty'}</span><span>Last retrieval: {dateTime(item.lastRetrieval)}</span><span>Last result: {item.lastCacheStatus || 'none'}</span></article>)}
+      {status && !status.cachedSymbols.length && <div className="empty-card-state"><p>No Tiingo responses cached yet</p><span>Estimate first; the explicit refresh button is the only network action.</span></div>}
+    </div>
+  </section>
 }
 
 function DatasetWorkbench({ datasetId, navigate }) {
@@ -306,11 +447,12 @@ function DatasetWorkbench({ datasetId, navigate }) {
 
   return <div className="dataset-workbench-stack">
     <section className="dataset-trust-banner">
-      <div><p className="card-title">Market Data Foundation v4</p><h2>Know exactly which bars your research used.</h2><p>Preview quality before persistence, preserve every immutable revision, and choose a concrete snapshot for every backtest or experiment.</p></div>
-      <div className="dataset-source-legend"><SourceBadge kind="demo" /><span>{counts.demo || 0}</span><SourceBadge kind="csv" /><span>{counts.csv || 0}</span><SourceBadge kind="real-provider" /><span>{counts['real-provider'] || 0}</span></div>
+      <div><p className="card-title">Tiingo Free-Tier Historical Data and Local Cache v6</p><h2>Know exactly which bars your research used.</h2><p>Acquire genuine daily history within a guarded budget, then keep every backtest and experiment on immutable local snapshots.</p></div>
+      <div className="dataset-source-legend"><SourceBadge kind="demo" /><span>{counts.demo || 0}</span><SourceBadge kind="csv" /><span>{counts.csv || 0}</span><SourceBadge kind="real-provider" /><span>{counts['real-provider'] || 0}</span><SourceBadge kind="legacy" /><span>research records only</span></div>
     </section>
-    <div className="dataset-demo-wall">DEMO MEANS SYNTHETIC. ONLY CSV IMPORT OR A CONFIGURED REAL PROVIDER REPRESENTS EXTERNAL HISTORY.</div>
+    <div className="dataset-demo-wall">DEMO IS SYNTHETIC. CSV IMPORT DESCRIBES TRANSPORT, NOT LICENSING OR AUTHENTICITY. ONLY POSITIVELY PROVEN EXTERNAL PROVIDERS RECEIVE THE REAL HISTORICAL LABEL.</div>
     {error && <div className="error-message">{error}</div>}
+    <TiingoCachePanel onSynced={refresh} />
     <section className="dataset-catalog card">
       <div className="section-heading-inline"><div><p className="card-title">Persisted catalog</p><h2>Datasets and current immutable snapshots</h2></div><span className="count-badge">{datasets.length}</span></div>
       <div className="dataset-card-grid">{datasets.map(dataset => <button type="button" key={dataset.id} onClick={() => navigate({ page: 'datasets', datasetId: dataset.id })}><DatasetIdentity dataset={dataset} /></button>)}</div>

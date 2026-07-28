@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -16,6 +17,8 @@ let temporaryDirectory;
 test.before(async () => {
   temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trading-dataset-api-'));
   process.env.TRADING_DB_PATH = path.join(temporaryDirectory, 'test.db');
+  process.env.TIINGO_API_KEY = '';
+  process.env.TIINGO_SCHEDULER_ENABLED = 'false';
   ({ app: api, closeDatabase, initDB: initialize } = require('./index'));
   await initialize({ silent: true });
   await new Promise((resolve, reject) => {
@@ -50,6 +53,19 @@ function csvInput(csvText, overrides = {}) {
   };
 }
 
+function provenanceManifest(csvText) {
+  return {
+    contract: 'MarketDataProvenanceManifest', version: 1,
+    sourceName: 'API provider export fixture', homepageUrl: 'https://provider.example/',
+    sourceUrl: 'https://provider.example/exports/test.csv', termsUrl: 'https://provider.example/terms',
+    retrievedAt: '2025-01-11T02:03:04.000Z', symbol: 'TEST', exchange: 'NASDAQ',
+    timezone: 'America/New_York', timeframe: '1d', adjustmentPolicy: 'raw',
+    checksum: { algorithm: 'sha256', value: crypto.createHash('sha256').update(csvText).digest('hex') },
+    rowCount: 4, localResearchUsePermitted: true, localStoragePermitted: true,
+    redistributionPolicy: 'restricted', importWarnings: [], licenseNotes: 'API fixture.'
+  };
+}
+
 test('provider capabilities and daily/minute dataset API flows are versioned and quality-backed', async () => {
   const capabilities = await json('/api/market-data/providers');
   assert.equal(capabilities.response.status, 200);
@@ -58,15 +74,18 @@ test('provider capabilities and daily/minute dataset API flows are versioned and
   assert.equal(capabilities.payload.data.capabilities.providers.some(item => item.id === 'deterministic-demo' && item.kind === 'demo'), true);
   assert.equal(JSON.stringify(capabilities.payload).includes('Token '), false);
 
-  const dailyPreview = await post('/api/datasets/preview', csvInput(dailyCsvFixture()));
+  const dailyCsv = dailyCsvFixture();
+  const dailyPreview = await post('/api/datasets/preview', csvInput(dailyCsv, { provenanceManifest: provenanceManifest(dailyCsv) }));
   assert.equal(dailyPreview.response.status, 200);
   assert.equal(dailyPreview.payload.data.preview.canPersist, true);
   assert.equal(dailyPreview.payload.data.preview.quality.coverage.expectedBars, 4);
+  assert.equal(dailyPreview.payload.data.preview.metadata.provenanceManifest.sourceName, 'API provider export fixture');
   const dailyImport = await post('/api/datasets/import', { previewId: dailyPreview.payload.data.preview.id, name: 'Daily API fixture' });
   assert.equal(dailyImport.response.status, 201);
   const daily = dailyImport.payload.data.dataset;
   assert.equal(daily.currentSnapshot.hash.length, 64);
   assert.equal(daily.sourceBadge, 'CSV import');
+  assert.equal(daily.providerMetadata.provenanceManifest.termsUrl, 'https://provider.example/terms');
 
   const minutePreview = await post('/api/datasets/preview', csvInput(minuteCsvFixture(), {
     timeframe: '1m', startDate: '2025-03-10', endDate: '2025-03-10'

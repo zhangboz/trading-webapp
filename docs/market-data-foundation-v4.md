@@ -56,8 +56,8 @@ expanded, copied, or presented as minute data.
 Demo data is deterministic synthetic output, not observed history. It is
 deliberately labeled `demo` rather than raw or adjusted.
 
-The Tiingo adapter calls only the official
-`/tiingo/daily/<ticker>/prices` endpoint. In raw mode it maps `open`, `high`,
+The Tiingo adapter reaches the official `/tiingo/daily/<ticker>/prices`
+endpoint only through the v6 durable cache and budget controller. In raw mode it maps `open`, `high`,
 `low`, `close`, and `volume`. In provider-adjusted mode it maps `adjOpen`,
 `adjHigh`, `adjLow`, `adjClose`, and `adjVolume`. Tiingo documents both raw and
 adjusted EOD fields and describes its adjustment treatment; this app does not
@@ -65,10 +65,14 @@ recalculate or second-guess those values. See the
 [official Tiingo EOD documentation](https://www.tiingo.com/documentation/end-of-day)
 and [Tiingo authentication/usage documentation](https://www.tiingo.com/documentation/general).
 
-`TIINGO_API_KEY` is read from the environment at request time and placed only
+`TIINGO_API_KEY` is read from the ignored root environment file and placed only
 in the authorization header. It is never included in ingestion metadata,
 provider capabilities, logs, API responses, datasets, revisions, snapshots, or
-reports. Without the key, Tiingo remains visible as optional but unconfigured.
+reports. Cached ranges remain usable without the key or network. Automatic
+scheduling is off unless `TIINGO_SCHEDULER_ENABLED=true` is explicitly set.
+See [Tiingo Free-Tier Historical Data and Local Cache v6](tiingo-free-tier-cache-v6.md)
+for cache modes, request-ledger fields, local quotas, API/CLI workflows, and the
+bounded live acquisition report.
 
 ## Deterministic CSV formats
 
@@ -100,6 +104,21 @@ timestamp,symbol,open,high,low,close,volume
 The user must declare `raw` or `provider-adjusted`. This declaration records
 provenance; it does not transform prices. A provider-adjusted CSV is trustworthy
 only to the extent that its external creator is trustworthy.
+
+CSV requests may also include `provenanceManifest`, a
+`MarketDataProvenanceManifest` version 1 object. The adapter cross-checks the
+manifest symbol, timeframe, timezone, adjustment policy, exact CSV SHA-256, and
+data-row count. It also requires explicit declarations that the submitter's
+terms permit local research and storage, and preserves the source/terms URLs,
+source retrieval timestamp, optional exchange, redistribution policy, warnings,
+and license notes. A valid manifest improves auditability but does not change
+the source badge from **CSV IMPORT**.
+
+The API supplies the manifest directly in `POST /api/datasets/preview`; the CLI
+uses `--provenance-manifest <path-to-json>`. The UI accepts a separate JSON file
+and shows the verified manifest hash before persistence. See
+[the v5 source audit](free-market-data-source-audit.md) for the schema template
+and authorization guidance.
 
 ## US-equity session calendar
 
@@ -203,7 +222,7 @@ Every command emits `MarketDatasetCliResponse` version 1 or `CliError` version
 
 ```powershell
 npm run dataset -- capabilities
-npm run dataset -- preview --provider csv-import --symbol AAPL --timeframe 1d --from 2025-01-01 --to 2025-12-31 --adjustment-status raw --csv-file .\aapl-daily.csv
+npm run dataset -- preview --provider csv-import --symbol AAPL --timeframe 1d --from 2025-01-01 --to 2025-12-31 --adjustment-status raw --csv-file .\aapl-daily.csv --provenance-manifest .\aapl-daily.provenance.json
 npm run dataset -- import --preview-id PREVIEW_ID --name "AAPL daily raw"
 npm run dataset -- ingest --provider csv-import --symbol AAPL --timeframe 1m --from 2025-03-10 --to 2025-03-10 --adjustment-status raw --csv-file .\aapl-minute.csv --name "AAPL minute raw"
 npm run dataset -- list --provider-kind csv
@@ -213,7 +232,7 @@ npm run dataset -- quality --dataset-id DATASET_ID
 npm run dataset -- snapshots --dataset-id DATASET_ID
 npm run dataset -- snapshot-create --dataset-id DATASET_ID
 npm run dataset -- snapshot-verify --dataset-id DATASET_ID --snapshot-id SNAPSHOT_ID
-npm run dataset -- refresh-preview --dataset-id DATASET_ID --from 2025-01-01 --to 2025-12-31 --csv-file .\replacement.csv
+npm run dataset -- refresh-preview --dataset-id DATASET_ID --from 2025-01-01 --to 2025-12-31 --csv-file .\replacement.csv --provenance-manifest .\replacement.provenance.json
 npm run dataset -- refresh --dataset-id DATASET_ID --preview-id PREVIEW_ID
 ```
 
@@ -229,7 +248,8 @@ npm run experiment -- preview --spec '{"type":"parameter-sweep","strategyId":"sm
 - Tiingo is EOD-only in this milestone and is tested with mocked official
   response fixtures when a credential is unavailable.
 - CSV import records the user's adjustment declaration but cannot independently
-  prove the upstream corporate-action methodology.
+  prove the upstream corporate-action methodology. A provenance manifest is a
+  cross-checked declaration, not independent legal or market-data verification.
 - The calendar is a carefully documented pinned adapter, not a live exchange
   notice feed; exceptional future closures require a versioned update.
 - Data quality can detect suspicious jumps but cannot decide whether a jump is

@@ -6,124 +6,135 @@ const {
   createIngestionResult,
   createProviderBar
 } = require('./marketDataProvider');
+const {
+  CACHE_MODES,
+  TIINGO_CACHE_ADAPTER_VERSION,
+  TIINGO_EOD_BASE_URL,
+  TIINGO_PROVIDER_ID
+} = require('./tiingoCacheService');
 
-const TIINGO_PROVIDER_ID = 'tiingo-eod';
-const TIINGO_ADAPTER_VERSION = 1;
-const TIINGO_EOD_BASE_URL = 'https://api.tiingo.com/tiingo/daily';
+const TIINGO_ADAPTER_VERSION = TIINGO_CACHE_ADAPTER_VERSION;
 
-function createTiingoMarketDataProvider({ fetchImpl, apiKey = null, now = () => new Date() }) {
-  if (typeof fetchImpl !== 'function') throw new TypeError('Tiingo provider requires a fetch implementation');
-  const configured = () => Boolean(typeof apiKey === 'function' ? apiKey() : apiKey);
-  const capability = () => ({
-    contract: 'MarketDataProviderCapability',
-    contractVersion: PROVIDER_CONTRACT_VERSION,
-    id: TIINGO_PROVIDER_ID,
-    adapterVersion: TIINGO_ADAPTER_VERSION,
-    kind: 'real-provider',
-    label: 'Tiingo end-of-day',
-    configured: configured(),
-    requiresCredential: true,
-    environmentVariable: 'TIINGO_API_KEY',
-    timeframes: ['1d'],
-    adjustmentStatuses: ['raw', 'provider-adjusted'],
-    endpoint: 'official Tiingo end-of-day historical prices API',
-    semantics: [
-      'Raw mode maps Tiingo open/high/low/close/volume fields without modification.',
-      'Provider-adjusted mode maps Tiingo adjOpen/adjHigh/adjLow/adjClose/adjVolume fields and labels them provider-adjusted.',
-      'The adapter never computes corporate-action adjustments and never persists, returns, or logs the API key.',
-      'This adapter is daily only; minute data must not be inferred from EOD responses.'
-    ]
-  });
+function createTiingoMarketDataProvider({ cacheService }) {
+  if (!cacheService || typeof cacheService.acquire !== 'function') {
+    throw new TypeError('Tiingo provider requires the durable cache service');
+  }
 
-  async function ingest(request) {
-    const secret = typeof apiKey === 'function' ? apiKey() : apiKey;
-    if (!secret) {
-      const error = new Error('Tiingo is unavailable because TIINGO_API_KEY is not configured');
-      error.status = 503;
-      error.apiCode = 'MARKET_DATA_PROVIDER_NOT_CONFIGURED';
-      throw error;
-    }
-    const query = new URLSearchParams({ startDate: request.startDate, endDate: request.endDate });
-    const url = `${TIINGO_EOD_BASE_URL}/${encodeURIComponent(request.symbol)}/prices?${query}`;
-    const response = await fetchImpl(url, { headers: { Authorization: `Token ${secret}`, Accept: 'application/json' } });
-    if (!response.ok) {
-      const error = new Error(`Tiingo historical prices request failed with HTTP ${response.status}`);
-      error.status = response.status === 429 ? 429 : 502;
-      error.apiCode = response.status === 429 ? 'MARKET_DATA_PROVIDER_RATE_LIMITED' : 'MARKET_DATA_PROVIDER_REQUEST_FAILED';
-      error.details = { provider: TIINGO_PROVIDER_ID, upstreamStatus: response.status };
-      throw error;
-    }
-    const rawBody = await response.text();
-    let rows;
-    try { rows = JSON.parse(rawBody); } catch {
-      const error = new Error('Tiingo returned invalid JSON');
-      error.status = 502;
-      error.apiCode = 'INVALID_PROVIDER_RESPONSE';
-      throw error;
-    }
-    if (!Array.isArray(rows)) {
-      const error = new Error('Tiingo returned a non-array historical response');
-      error.status = 502;
-      error.apiCode = 'INVALID_PROVIDER_RESPONSE';
-      throw error;
-    }
-    const retrievedAt = now().toISOString();
-    const rawPayloadHash = canonicalHash(rawBody);
-    const datasetIdentity = `tiingo-eod-v${TIINGO_ADAPTER_VERSION}:${request.symbol}:${request.startDate}:${request.endDate}:${request.adjustmentStatus}:${rawPayloadHash.slice(0, 24)}`;
+  const capability = () => {
+    const credentialConfigured = cacheService.credentialConfigured();
+    const cacheAvailable = cacheService.hasCachedData();
+    return {
+      contract: 'MarketDataProviderCapability',
+      contractVersion: PROVIDER_CONTRACT_VERSION,
+      id: TIINGO_PROVIDER_ID,
+      adapterVersion: TIINGO_ADAPTER_VERSION,
+      kind: 'real-provider',
+      label: 'Tiingo end-of-day via durable local cache',
+      configured: credentialConfigured || cacheAvailable,
+      credentialConfigured,
+      cacheAvailable,
+      requiresCredential: true,
+      environmentVariable: 'TIINGO_API_KEY',
+      timeframes: ['1d'],
+      adjustmentStatuses: ['raw', 'provider-adjusted'],
+      cacheModes: CACHE_MODES,
+      defaultCacheMode: 'cache-first',
+      endpoint: 'official Tiingo end-of-day historical prices API',
+      semantics: [
+        'Every network request passes through the durable cache, serialized budget controller, and sanitized request ledger.',
+        'Cache-first is the default; fully covered and contained requests make zero network calls.',
+        'Raw and provider-adjusted datasets are derived from the same cached Tiingo response fields.',
+        'Provider-adjusted mode maps Tiingo adjOpen/adjHigh/adjLow/adjClose/adjVolume without recomputing corporate actions.',
+        'Backtests and experiments consume immutable local snapshots and never invoke this provider.',
+        'The current incomplete US trading day is excluded from daily acquisitions.',
+        'The API key is used only in the outbound Authorization header and is never returned, persisted, or logged.'
+      ]
+    };
+  };
+
+  async function ingest(request, rawInput = {}) {
+    const acquisition = await cacheService.acquire({
+      ...request,
+      cacheMode: rawInput.cacheMode || rawInput.mode || 'cache-first',
+      tailSessions: rawInput.tailSessions
+    });
     const adjusted = request.adjustmentStatus === 'provider-adjusted';
     const fields = adjusted
       ? { open: 'adjOpen', high: 'adjHigh', low: 'adjLow', close: 'adjClose', volume: 'adjVolume' }
       : { open: 'open', high: 'high', low: 'low', close: 'close', volume: 'volume' };
-    const parseIssues = [];
-    const bars = [];
-    rows.forEach((row, index) => {
-      const rowNumber = index + 1;
-      const sessionDate = String(row?.date || '').slice(0, 10);
-      const values = Object.fromEntries(Object.entries(fields).map(([target, source]) => [target, Number(row?.[source])]));
-      const invalid = Object.entries(values).filter(([, value]) => !Number.isFinite(value)).map(([field]) => field);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(sessionDate) || invalid.length) {
-        parseIssues.push({ severity: 'error', code: 'TIINGO_INVALID_RESPONSE_ROW', message: 'Tiingo response row is missing a valid date or requested OHLCV fields.', evidence: { row: rowNumber, invalidFields: invalid, date: row?.date ?? null, adjustmentStatus: request.adjustmentStatus } });
-        return;
+    const selectedContent = acquisition.rows.map(row => ({
+      sessionDate: row.sessionDate,
+      open: row[fields.open], high: row[fields.high], low: row[fields.low], close: row[fields.close], volume: row[fields.volume],
+      splitFactor: row.splitFactor, dividendCash: row.divCash
+    }));
+    const rawPayloadHash = canonicalHash(selectedContent);
+    const datasetIdentity = `tiingo-cache-v${TIINGO_ADAPTER_VERSION}:${request.symbol}:${acquisition.request.startDate}:${acquisition.request.endDate}:${request.adjustmentStatus}:${rawPayloadHash.slice(0, 24)}`;
+    const retrievedAt = acquisition.cache.acquisitions.at(-1)?.retrievedAt
+      || acquisition.rows.map(row => row.retrievedAt).sort().at(-1)
+      || new Date(0).toISOString();
+    const bars = acquisition.rows.map(row => createProviderBar({
+      symbol: request.symbol,
+      timestamp: `${row.sessionDate}T00:00:00.000Z`,
+      timeframe: '1d',
+      open: row[fields.open],
+      high: row[fields.high],
+      low: row[fields.low],
+      close: row[fields.close],
+      volume: row[fields.volume],
+      source: 'TIINGO',
+      provenance: {
+        provider: TIINGO_PROVIDER_ID,
+        providerVersion: TIINGO_ADAPTER_VERSION,
+        providerKind: 'real-provider',
+        datasetIdentity,
+        contentHash: rawPayloadHash,
+        retrievedAt: row.retrievedAt,
+        requestedRange: { startDate: acquisition.request.startDate, endDate: acquisition.request.endDate },
+        timezone: request.timezone,
+        session: request.session,
+        adjustmentStatus: request.adjustmentStatus,
+        adjustmentFields: fields,
+        cache: {
+          mode: acquisition.cache.mode,
+          status: acquisition.cache.status,
+          acquisitionId: row.acquisitionId,
+          responseHash: row.responseHash,
+          rowHash: row.rowHash
+        },
+        corporateActionEvidence: { splitFactor: row.splitFactor, dividendCash: row.divCash }
       }
-      bars.push(createProviderBar({
-        symbol: request.symbol,
-        timestamp: `${sessionDate}T00:00:00.000Z`,
-        timeframe: '1d',
-        ...values,
-        source: 'TIINGO',
-        provenance: {
-          provider: TIINGO_PROVIDER_ID,
-          providerVersion: TIINGO_ADAPTER_VERSION,
-          providerKind: 'real-provider',
-          datasetIdentity,
-          rawPayloadHash,
-          retrievedAt,
-          requestedRange: { startDate: request.startDate, endDate: request.endDate },
-          timezone: request.timezone,
-          session: request.session,
-          adjustmentStatus: request.adjustmentStatus,
-          adjustmentFields: fields,
-          corporateActionEvidence: {
-            splitFactor: Number.isFinite(Number(row.splitFactor)) ? Number(row.splitFactor) : null,
-            dividendCash: Number.isFinite(Number(row.divCash)) ? Number(row.divCash) : null
-          }
-        }
-      }));
-    });
+    }));
+    const changeEvidence = acquisition.cache.acquisitions.reduce((totals, item) => ({
+      added: totals.added + Number(item.changes.added || 0),
+      changed: totals.changed + Number(item.changes.changed || 0),
+      unchanged: totals.unchanged + Number(item.changes.unchanged || 0),
+      removed: totals.removed + Number(item.changes.removed || 0)
+    }), { added: 0, changed: 0, unchanged: 0, removed: 0 });
     return createIngestionResult({
-      provider: { id: TIINGO_PROVIDER_ID, adapterVersion: TIINGO_ADAPTER_VERSION, kind: 'real-provider', label: 'Tiingo end-of-day' },
-      request,
+      provider: { id: TIINGO_PROVIDER_ID, adapterVersion: TIINGO_ADAPTER_VERSION, kind: 'real-provider', label: 'Tiingo end-of-day via durable local cache' },
+      request: { ...request, startDate: acquisition.request.startDate, endDate: acquisition.request.endDate },
       bars,
       retrievedAt,
       datasetIdentity,
       rawPayloadHash,
       metadata: {
         officialEndpoint: `${TIINGO_EOD_BASE_URL}/<ticker>/prices`,
-        responseRows: rows.length,
+        responseRows: bars.length,
         mappedFields: fields,
-        adjustmentMethod: adjusted ? 'provider-supplied Tiingo adjusted fields' : 'none; raw Tiingo fields'
+        adjustmentMethod: adjusted ? 'provider-supplied Tiingo adjusted fields' : 'none; raw Tiingo fields',
+        rawAndAdjustedFieldsRetainedInLocalCache: true,
+        cache: {
+          mode: acquisition.cache.mode,
+          status: acquisition.cache.status,
+          upstreamRequestCount: acquisition.cache.upstreamRequestCount,
+          networkIntervals: acquisition.cache.networkIntervals,
+          successfullyRequestedCoverage: acquisition.cache.coverageIntervals,
+          acquisitionIds: acquisition.cache.acquisitions.map(item => item.id),
+          responseBytes: acquisition.cache.acquisitions.reduce((sum, item) => sum + Number(item.responseBytes || 0), 0),
+          changeEvidence
+        }
       },
-      parseIssues
+      parseIssues: []
     });
   }
 

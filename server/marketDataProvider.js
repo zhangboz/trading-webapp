@@ -145,7 +145,8 @@ class MarketDataProviderRegistry {
   async ingest(providerId, input) {
     const provider = this.get(providerId);
     const capability = provider.capability();
-    if (!capability.configured && capability.requiresCredential) {
+    const cacheOnly = String(input?.cacheMode || input?.mode || '').trim().toLowerCase() === 'cache-only';
+    if (!capability.configured && capability.requiresCredential && !cacheOnly) {
       throw new MarketDataProviderError(503, 'MARKET_DATA_PROVIDER_NOT_CONFIGURED', `${capability.label} is unavailable because its required environment variable is not configured`);
     }
     const request = normalizeProviderRequest(input, capability);

@@ -34,7 +34,7 @@ test('strategy CLI validates, saves, reloads, runs, reports, lists, and reproduc
   const invoke = args => {
     const result = spawnSync(process.execPath, [path.join(__dirname, 'strategy-cli.js'), ...args], {
       cwd: path.join(__dirname, '..'),
-      env: { ...process.env, TRADING_DB_PATH: databasePath },
+      env: { ...process.env, TRADING_DB_PATH: databasePath, TIINGO_API_KEY: '', TIINGO_SCHEDULER_ENABLED: 'false' },
       encoding: 'utf8',
       maxBuffer: 10 * 1024 * 1024
     });
@@ -75,7 +75,7 @@ test('strategy CLI validates, saves, reloads, runs, reports, lists, and reproduc
 function childProcessResult(script, args, databasePath) {
   const result = spawnSync(process.execPath, [script, ...args], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, TRADING_DB_PATH: databasePath },
+    env: { ...process.env, TRADING_DB_PATH: databasePath, TIINGO_API_KEY: '', TIINGO_SCHEDULER_ENABLED: 'false' },
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024
   });

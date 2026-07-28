@@ -324,7 +324,8 @@ function applyBacktestSchema(db) {
     ['adjustment_status', 'TEXT'],
     ['dataset_identity', 'TEXT'],
     ['retrieved_at', 'TEXT'],
-    ['quality_report_json', 'TEXT']
+    ['quality_report_json', 'TEXT'],
+    ['provider_metadata_json', 'TEXT']
   ];
   for (const [name, definition] of snapshotMetadataColumns) {
     ensureColumn(db, 'market_data_snapshots', name, definition);

@@ -10,8 +10,9 @@ versions, run deterministic backtests, and reproduce earlier results.
 The Strategy Workbench now has four connected areas:
 
 - **Datasets** previews and validates synthetic demo, user-imported CSV, or
-  optional Tiingo end-of-day history; stores immutable revisions/snapshots; and
-  shows provenance, adjustment status, quality gaps, and hashes.
+  Tiingo end-of-day history through a guarded durable cache; stores immutable
+  revisions/snapshots; and shows provenance, adjustment status, quality gaps,
+  cache coverage, quota usage, and hashes.
 - **Strategies** compiles restricted Trading DSL v1 and runs a saved version
   only after the user selects a concrete immutable dataset snapshot.
 - **Backtest runs** shows metrics, fills, assumptions, the exact strategy source,
@@ -32,12 +33,29 @@ not actual market history. Red labels identify it throughout the workbench.
 Users can import deterministic daily or one-minute OHLCV CSV. CSV timestamps,
 session coverage, duplicates, conflicts, price relationships, and gaps are
 validated before persistence. The user must say whether the source is raw or
-provider-adjusted; the app never invents corporate-action adjustments.
+provider-adjusted; the app never invents corporate-action adjustments. A
+versioned provenance manifest can record the original source and terms URL,
+retrieval time, rights, exchange, adjustment policy, SHA-256, row count, and
+warnings. The server cross-checks the manifest but keeps the transport labeled
+**CSV IMPORT** rather than treating user-supplied assertions as provider proof.
 
-Tiingo is the first optional real-data provider. It uses Tiingo's official
-end-of-day endpoint only and requires `TIINGO_API_KEY`. The key is not stored or
-returned. The adapter is fully tested with mocked official response shapes, so
-the app does not require a real credential to run its test suite.
+The v5 no-key source audit examined Nasdaq Data Link WIKI, Stooq, official NYSE
+products, SEC data, CRSP/WRDS, a licensed static Plotly sample, and unofficial
+Yahoo/yfinance routes. No candidate passed every anonymous-access, legal, and
+technical gate, so no external bars were acquired. Details and the ranked
+free-key handoff are in [the source audit](free-market-data-source-audit.md).
+
+Tiingo is the active real-data provider. Eight provider-adjusted datasets now
+cover SPY, QQQ, IWM, AAPL, MSFT, NVDA, AMZN, and GOOGL from 2010-01-04 through
+2026-07-17. The bootstrap used eight upstream calls and 8,520,144 bytes. The
+durable ignored cache retains raw and adjusted fields, split factors, cash
+dividends, hashes, interval coverage, and sanitized request evidence.
+
+Automatic Tiingo scheduling is off by default and requires
+`TIINGO_SCHEDULER_ENABLED=true`. Cache-first requests fetch only uncovered
+intervals; cache-only never contacts the provider; refresh-tail and
+force-revalidate are explicit. Backtests and experiments consume immutable
+snapshots only. The test suite mocks all Tiingo network access.
 
 ## What remains simulated or intentionally limited
 
@@ -58,7 +76,5 @@ the app does not require a real credential to run its test suite.
 
 1. Add a maintained exchange-calendar dependency or automated official-calendar
    update/audit pipeline with versioned exceptional closures.
-2. Add a second licensed minute-data provider and corporate-action reference
-   feed, then compare independent source identities and adjustment histories.
-3. Add stronger research governance: sealed test-set access, multiple-testing
+2. Add stronger research governance: sealed test-set access, multiple-testing
    corrections, experiment annotations, and exportable audit bundles.
