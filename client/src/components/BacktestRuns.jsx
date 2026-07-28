@@ -1,10 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getBacktest, listBacktests, reproduceBacktest } from '../services/api'
+import { downsampleSeries, seriesBounds } from '../utils/chartSeries'
 import { reproductionRelationship, shortRunId } from '../utils/runIdentity'
+import { marketDataSourceKind } from '../utils/sourceProvenance'
 import { SourceBadge } from './DatasetWorkbench'
+
+const FILL_PAGE_SIZE = 50
 
 function percent(value) {
   return value == null ? 'n/a' : `${(Number(value) * 100).toFixed(2)}%`
+}
+
+function number(value, digits = 2) {
+  return value == null ? 'n/a' : Number(value).toFixed(digits)
 }
 
 function money(value) {
@@ -19,12 +27,15 @@ function timestamp(value) {
 function Sparkline({ values, color, label, invert = false }) {
   const path = useMemo(() => {
     if (!values?.length) return ''
-    const normalized = values.map(Number)
-    const minimum = Math.min(...normalized)
-    const maximum = Math.max(...normalized)
+    const points = downsampleSeries(values)
+    const bounds = seriesBounds(points)
+    if (!bounds) return ''
+    const { minimum, maximum } = bounds
     const range = maximum - minimum || 1
-    return normalized.map((value, index) => {
-      const x = normalized.length === 1 ? 0 : index / (normalized.length - 1) * 100
+    const lastIndex = Math.max(1, values.length - 1)
+    return points.map((point, index) => {
+      const x = point.index / lastIndex * 100
+      const value = point.value
       const ratio = (value - minimum) / range
       const y = (invert ? ratio : 1 - ratio) * 36 + 2
       return `${index === 0 ? 'M' : 'L'} ${x.toFixed(3)} ${y.toFixed(3)}`
@@ -37,6 +48,45 @@ function Sparkline({ values, color, label, invert = false }) {
         <path d={path} fill="none" stroke={color} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
       </svg>
     </div>
+  )
+}
+
+function FillLedger({ fills }) {
+  const [page, setPage] = useState(1)
+  const pageCount = Math.max(1, Math.ceil(fills.length / FILL_PAGE_SIZE))
+  const visiblePage = Math.min(page, pageCount)
+  const visibleFills = fills.slice((visiblePage - 1) * FILL_PAGE_SIZE, visiblePage * FILL_PAGE_SIZE)
+
+  useEffect(() => { setPage(1) }, [fills])
+
+  return (
+    <section className="fill-ledger" aria-labelledby="fill-ledger-title">
+      <div className="fill-ledger-heading">
+        <h3 id="fill-ledger-title">Complete fill ledger</h3>
+        {fills.length > FILL_PAGE_SIZE && <span>{fills.length} fills · page {visiblePage} of {pageCount}</span>}
+      </div>
+      <div className="strategy-table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>Side</th><th>Signal</th><th>Executed</th><th>Qty</th><th>Price</th><th>Fees</th><th>Realized P&amp;L</th></tr></thead>
+          <tbody>
+            {visibleFills.length ? visibleFills.map(fill => (
+              <tr key={fill.id}>
+                <td>{fill.id}</td><td className={`trade-side-${fill.side}`}>{fill.side}</td>
+                <td>{fill.signalTimestamp}</td><td>{fill.executedAt}</td><td>{fill.quantity}</td>
+                <td>{money(fill.price)}</td><td>{money(fill.fees.total)}</td><td>{fill.realizedPnl == null ? '—' : money(fill.realizedPnl)}</td>
+              </tr>
+            )) : <tr><td colSpan="8">No fills for this run.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      {pageCount > 1 && (
+        <div className="fill-ledger-pagination" aria-label="Fill ledger pages">
+          <button type="button" disabled={visiblePage === 1} onClick={() => setPage(value => Math.max(1, value - 1))}>Previous fills</button>
+          <span>Showing {(visiblePage - 1) * FILL_PAGE_SIZE + 1}–{Math.min(visiblePage * FILL_PAGE_SIZE, fills.length)} of {fills.length}</span>
+          <button type="button" disabled={visiblePage === pageCount} onClick={() => setPage(value => Math.min(pageCount, value + 1))}>Next fills</button>
+        </div>
+      )}
+    </section>
   )
 }
 
@@ -70,40 +120,51 @@ function RunHistory({ runs, navigate, loading }) {
 function BacktestRuns({ runId, navigate }) {
   const [runs, setRuns] = useState([])
   const [run, setRun] = useState(null)
-  const [loading, setLoading] = useState(true)
+  const [listLoading, setListLoading] = useState(true)
+  const [detailLoading, setDetailLoading] = useState(Boolean(runId))
   const [error, setError] = useState(null)
   const [reproducing, setReproducing] = useState(false)
 
   const refreshRuns = useCallback(async () => {
-    setLoading(true)
+    setListLoading(true)
     try {
       setRuns(await listBacktests(50))
       setError(null)
     } catch (requestError) {
       setError(requestError.message)
     } finally {
-      setLoading(false)
+      setListLoading(false)
     }
   }, [])
 
   useEffect(() => { refreshRuns() }, [refreshRuns])
   useEffect(() => {
+    let active = true
     if (!runId) {
       setRun(null)
-      return
+      setDetailLoading(false)
+      return () => { active = false }
     }
-    setLoading(true)
+    setRun(null)
+    setDetailLoading(true)
+    setError(null)
     getBacktest(runId)
       .then(result => {
+        if (!active) return
         setRun(result)
         setError(null)
       })
-      .catch(requestError => setError(requestError.message))
-      .finally(() => setLoading(false))
+      .catch(requestError => {
+        if (active) setError(requestError.message)
+      })
+      .finally(() => {
+        if (active) setDetailLoading(false)
+      })
+    return () => { active = false }
   }, [runId])
 
-  if (!runId) return <RunHistory runs={runs} navigate={navigate} loading={loading} />
-  if (loading && !run) return <div className="card workbench-loading">Loading result…</div>
+  if (!runId) return <RunHistory runs={runs} navigate={navigate} loading={listLoading} />
+  if (detailLoading) return <div className="card workbench-loading">Loading result…</div>
   if (error) return <div className="error-message">{error}</div>
   if (!run) return null
 
@@ -111,11 +172,19 @@ function BacktestRuns({ runId, navigate }) {
   const metrics = run.metrics || report?.metrics
   const fills = report?.fills || report?.trades || []
   const equity = report?.histories?.equity || []
-  const providerKind = report?.marketData?.dataset?.providerKind || (report?.marketData?.sources?.includes('DEMO') ? 'demo' : null)
+  const warnings = report?.warnings || []
+  const providerKind = marketDataSourceKind(report?.marketData)
+  const datasetEvidence = report?.marketData?.dataset
+  const tiingoCacheEvidence = datasetEvidence?.providerId === 'tiingo-eod' ? datasetEvidence.providerMetadata?.cache : null
   const metricItems = [
     ['Strategy return', percent(metrics?.totalReturn)],
     ['Buy & hold', percent(metrics?.buyAndHoldReturn)],
+    ['Excess return', percent(metrics?.excessReturn)],
+    ['Annualized return', percent(metrics?.annualizedReturn)],
     ['Max drawdown', percent(metrics?.maximumDrawdown)],
+    ['Sharpe ratio', number(metrics?.sharpeRatio)],
+    ['Sortino ratio', number(metrics?.sortinoRatio)],
+    ['Market exposure', percent(metrics?.exposurePercentage)],
     ['Ending equity', money(metrics?.endingEquity)],
     ['Total fees', money(metrics?.totalFees)],
     ['Fills', String(metrics?.fillCount ?? metrics?.tradeCount ?? 0)],
@@ -150,24 +219,42 @@ function BacktestRuns({ runId, navigate }) {
       </div>
 
       <section className={`run-dataset-proof ${providerKind === 'demo' ? 'dataset-identity-demo' : ''}`}>
-        {providerKind ? <SourceBadge kind={providerKind} /> : <span className="dataset-source-badge">LEGACY CACHE SNAPSHOT</span>}
+        <SourceBadge kind={providerKind} />
         {providerKind === 'demo' && <strong>SYNTHETIC DEMO DATA — NOT REAL MARKET HISTORY</strong>}
         <span>Dataset {run.data.datasetId || report?.marketData?.dataset?.id || 'legacy-cache'}</span>
         <span>Immutable snapshot</span><code>{run.data.snapshot?.id || report?.marketData?.snapshotId}</code>
         <span>Content hash</span><code>{run.data.snapshot?.hash || report?.marketData?.hash}</code>
+        {datasetEvidence?.providerId === 'tiingo-eod' && <><span>Tiingo · {datasetEvidence.adjustmentStatus} · retrieved {datasetEvidence.retrievedAt}</span><span>{report.marketData.firstTimestamp?.slice(0, 10)} → {report.marketData.lastTimestamp?.slice(0, 10)}</span><span>Acquisition cache: {tiingoCacheEvidence?.status || 'recorded'} · {tiingoCacheEvidence?.upstreamRequestCount ?? 0} upstream call(s) for the immutable revision</span></>}
       </section>
+      <p className="research-performance-disclaimer">Historical backtest profitability is not evidence of future profit.</p>
 
       {error && <div className="error-message">{error}</div>}
       {run.state === 'failed' && <div className="error-message">{run.failure?.code}: {run.failure?.message}</div>}
       {report && (
         <>
+          {warnings.length > 0 && (
+            <section className="backtest-warning-panel" aria-labelledby="backtest-warnings-title">
+              <div className="fill-ledger-heading">
+                <div><p className="card-title">Evidence checks</p><h3 id="backtest-warnings-title">Research warnings</h3></div>
+                <span className="count-badge">{warnings.length}</span>
+              </div>
+              {warnings.map(warning => (
+                <article key={`${warning.code}-${JSON.stringify(warning.evidence)}`}>
+                  <strong>{warning.code.replaceAll('_', ' ')}</strong>
+                  <p>{warning.message}</p>
+                  {warning.evidence && <code>{JSON.stringify(warning.evidence)}</code>}
+                </article>
+              ))}
+            </section>
+          )}
+
           <div className="result-metrics" aria-label="Backtest result metrics">
             {metricItems.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}
           </div>
 
           <div className="result-context">
             <div><span>Parameters</span><code>{JSON.stringify(run.strategy.parameters)}</code></div>
-            <div><span>Date range</span><strong>{run.dateRange.start} → {run.dateRange.end}</strong></div>
+            <div><span>Requested range</span><strong>{run.dateRange.start} → {run.dateRange.end}</strong></div>
             <div><span>Engine</span><strong>{run.engine.id} v{run.engine.version}</strong></div>
             <button type="button" onClick={reproduce} disabled={reproducing || !run.sourceSnapshot}>
               {!run.sourceSnapshot ? 'Legacy run not reproducible' : (reproducing ? 'Reproducing…' : 'Reproduce from snapshot')}
@@ -179,23 +266,7 @@ function BacktestRuns({ runId, navigate }) {
             <Sparkline values={equity.map(point => point.drawdown)} color="#ff7b72" label="Drawdown" invert />
           </div>
 
-          <section className="fill-ledger" aria-labelledby="fill-ledger-title">
-            <h3 id="fill-ledger-title">Complete fill ledger</h3>
-            <div className="strategy-table-wrap">
-              <table>
-                <thead><tr><th>ID</th><th>Side</th><th>Signal</th><th>Executed</th><th>Qty</th><th>Price</th><th>Fees</th><th>Realized P&amp;L</th></tr></thead>
-                <tbody>
-                  {fills.length ? fills.map(fill => (
-                    <tr key={fill.id}>
-                      <td>{fill.id}</td><td className={`trade-side-${fill.side}`}>{fill.side}</td>
-                      <td>{fill.signalTimestamp}</td><td>{fill.executedAt}</td><td>{fill.quantity}</td>
-                      <td>{money(fill.price)}</td><td>{money(fill.fees.total)}</td><td>{fill.realizedPnl == null ? '—' : money(fill.realizedPnl)}</td>
-                    </tr>
-                  )) : <tr><td colSpan="8">No fills for this run.</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <FillLedger fills={fills} />
 
           <div className="result-details-grid">
             <details open><summary>Assumptions</summary><ul>{report.assumptions.map(item => <li key={item}>{item}</li>)}</ul></details>

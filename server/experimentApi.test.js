@@ -81,7 +81,8 @@ test('capability and experiment APIs share durable services from preview through
   assert.equal(preview.payload.data.workload.totalEvaluations, 5);
 
   const createdResponse = await json('/api/experiments', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input())
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input({ expectedSpecHash: preview.payload.data.spec.hash }))
   });
   assert.equal(createdResponse.response.status, 202);
   const created = createdResponse.payload.data.experiment;
@@ -133,6 +134,26 @@ test('capability and experiment APIs share durable services from preview through
     body: JSON.stringify({ experimentIds: [created.id, reproduced.id] })
   });
   assert.equal(comparison.payload.data.comparison.experiments.length, 2);
+});
+
+test('experiment launch rejects inputs that changed after preview', async () => {
+  const preview = await json('/api/experiments/preview', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input())
+  });
+  assert.equal(preview.response.status, 200);
+
+  const changed = await json('/api/experiments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input({
+      expectedSpecHash: preview.payload.data.spec.hash,
+      executionProfiles: { selection: 'conservative', stress: 'conservative' }
+    }))
+  });
+  assert.equal(changed.response.status, 409);
+  assert.equal(changed.payload.error.code, 'EXPERIMENT_PREVIEW_MISMATCH');
+  assert.equal(changed.payload.error.details.expectedSpecHash, preview.payload.data.spec.hash);
+  assert.notEqual(changed.payload.error.details.actualSpecHash, preview.payload.data.spec.hash);
 });
 
 test('experiment APIs return stable validation errors and support cancellation', async () => {

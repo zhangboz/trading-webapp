@@ -425,9 +425,22 @@ function createExperimentService({
   function createExperiment(rawInput, { reproducedFrom = null } = {}) {
     const createdAt = now().toISOString();
     const prepared = prepare(rawInput, createdAt);
+    const expectedSpecHash = rawInput?.expectedSpecHash;
+    if (expectedSpecHash != null && !/^[a-f0-9]{64}$/.test(String(expectedSpecHash))) {
+      throw new ServiceError(400, 'INVALID_EXPERIMENT_PREVIEW_HASH', 'expectedSpecHash must be a lowercase SHA-256 hash');
+    }
+    if (expectedSpecHash && prepared.spec.hash !== expectedSpecHash) {
+      throw new ServiceError(
+        409,
+        'EXPERIMENT_PREVIEW_MISMATCH',
+        'Experiment inputs changed after preview. Preview the workload again before launching.',
+        { expectedSpecHash, actualSpecHash: prepared.spec.hash }
+      );
+    }
     const id = `exp_${createdAt.replace(/[-:.TZ]/g, '').slice(0, 17)}_${crypto.randomBytes(4).toString('hex')}`;
+    const { expectedSpecHash: omittedExpectedSpecHash, ...requestInput } = rawInput;
     const request = {
-      ...rawInput,
+      ...requestInput,
       strategyId: prepared.strategy.id,
       strategyVersion: prepared.strategy.version,
       marketDataSnapshotId: prepared.marketData.id

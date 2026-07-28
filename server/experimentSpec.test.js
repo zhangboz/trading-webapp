@@ -73,8 +73,9 @@ test('experiment specs are immutable, hash exact dependencies, and preview chron
     constraints: { minimumCompletedRoundTrips: 1, maximumDrawdown: 0.5 },
     executionProfiles: { selection: 'baseline', stress: 'conservative' },
     startingCash: 25000
-  }, { ...values, createdAt: '2026-07-18T00:00:00.000Z' });
+  }, { ...values, createdAt: '2026-07-19T00:00:00.000Z' });
   assert.equal(second.hash, spec.hash);
+  assert.notEqual(second.createdAt, spec.createdAt);
   assert.equal(Object.isFrozen(spec), true);
   assert.equal(Object.isFrozen(spec.marketData), true);
   const preview = workloadPreview(spec, values.bars);

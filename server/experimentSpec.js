@@ -200,10 +200,9 @@ function createExperimentSpec(input, { compiled, strategy, marketData, createdAt
     || (constraints.maximumDrawdown != null && (!Number.isFinite(constraints.maximumDrawdown) || constraints.maximumDrawdown < 0 || constraints.maximumDrawdown > 1))) {
     throw new ExperimentValidationError('INVALID_EXPERIMENT_CONSTRAINTS', 'Constraints require a nonnegative integer minimumCompletedRoundTrips and maximumDrawdown from 0 to 1');
   }
-  const body = {
+  const identity = {
     contract: 'ExperimentSpec',
     version: EXPERIMENT_SPEC_VERSION,
-    createdAt,
     type,
     strategy: {
       id: strategy.id,
@@ -236,8 +235,13 @@ function createExperimentSpec(input, { compiled, strategy, marketData, createdAt
     resourceLimits: EXPERIMENT_LIMITS,
     workload: { candidateCount: grid.candidateCount, foldCount: folds.length, totalEvaluations }
   };
-  const hash = hashObject(body);
-  return deepFreeze({ ...body, id: `es_${hash.slice(0, 24)}`, hash });
+  const hash = hashObject(identity);
+  return deepFreeze({
+    ...identity,
+    id: `es_${hash.slice(0, 24)}`,
+    hash,
+    createdAt
+  });
 }
 
 function workloadPreview(spec, bars) {

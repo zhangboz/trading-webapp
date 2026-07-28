@@ -2125,6 +2125,26 @@ select:disabled {
   margin: 13px 0;
 }
 
+.strategy-source-status {
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 10px 0 13px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-soft);
+}
+
+.strategy-source-status strong { font-size: 0.8rem; }
+.strategy-source-status span { color: var(--text-muted); font-size: 0.76rem; }
+.strategy-source-status-saved,
+.strategy-source-status-valid { border-color: rgba(86, 211, 100, 0.34); }
+.strategy-source-status-saved strong,
+.strategy-source-status-valid strong { color: var(--green); }
+.strategy-source-status-invalid { border-color: rgba(255, 123, 114, 0.42); }
+.strategy-source-status-invalid strong { color: var(--red); }
+
 .strategy-actions button,
 .result-context button {
   min-height: 39px;
@@ -2312,6 +2332,83 @@ select:disabled {
 
 .fill-ledger { min-width: 0; margin-top: 2px; }
 
+.fill-ledger-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.fill-ledger-heading > span {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.fill-ledger-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.fill-ledger-pagination span {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.fill-ledger-pagination button {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.fill-ledger-pagination button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.backtest-warning-panel {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 16px;
+  border: 1px solid rgba(210, 153, 34, 0.38);
+  border-radius: 12px;
+  background: rgba(210, 153, 34, 0.07);
+}
+
+.backtest-warning-panel h3 {
+  margin: 3px 0 0;
+}
+
+.backtest-warning-panel article {
+  display: grid;
+  gap: 5px;
+  padding: 11px 13px;
+  border-left: 3px solid #d29922;
+  border-radius: 8px;
+  background: rgba(5, 10, 20, 0.3);
+}
+
+.backtest-warning-panel article strong {
+  color: #f2cc60;
+  font-size: 0.78rem;
+}
+
+.backtest-warning-panel article p {
+  margin: 0;
+}
+
+.backtest-warning-panel article code {
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  overflow-wrap: anywhere;
+}
+
 .result-details-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2381,6 +2478,8 @@ select:disabled {
   .run-history-list button > :nth-child(n + 3) { grid-column: 1 / -1; }
   .strategy-actions button { width: 100%; }
   .result-context { grid-template-columns: 1fr; }
+  .fill-ledger-heading,
+  .fill-ledger-pagination { align-items: flex-start; flex-direction: column; }
 }
 
 /* Market Data Foundation v4 */
@@ -2917,6 +3016,7 @@ select:disabled {
   cursor: pointer;
 }
 .experiment-history-list button:hover { border-color: rgba(88, 166, 255, 0.5); }
+.experiment-history-list button > strong { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .experiment-history-list span,
 .experiment-history-list code { color: var(--text-muted); font-size: 0.75rem; }
 

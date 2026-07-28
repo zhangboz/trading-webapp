@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   getStrategyVersion,
   listDatasets,
@@ -7,6 +7,7 @@ import {
   saveStrategySource,
   validateStrategySource
 } from '../services/api'
+import { sourceBadgeLabel } from '../utils/sourceProvenance'
 import { parameterDefaults, resetParametersForSchema } from '../utils/strategyParameters'
 import { DatasetIdentity } from './DatasetWorkbench'
 
@@ -39,6 +40,7 @@ function replaceVersion(source, version) {
 }
 
 function StrategyEditor({ navigate }) {
+  const loadRequest = useRef(0)
   const [strategies, setStrategies] = useState([])
   const [selectedId, setSelectedId] = useState('sma-crossover')
   const [source, setSource] = useState('')
@@ -61,10 +63,13 @@ function StrategyEditor({ navigate }) {
   }, [])
 
   const loadVersion = useCallback(async (id, version) => {
+    const requestId = loadRequest.current + 1
+    loadRequest.current = requestId
     setBusy('loading')
     setError(null)
     try {
       const strategy = await getStrategyVersion(id, version)
+      if (loadRequest.current !== requestId) return
       setSelectedId(id)
       setSource(strategy.source)
       setMetadata(parseMetadata(strategy.source))
@@ -81,9 +86,9 @@ function StrategyEditor({ navigate }) {
       })
       setParameters(parameterDefaults(strategy.parameterSchema))
     } catch (requestError) {
-      setError(requestError.message)
+      if (loadRequest.current === requestId) setError(requestError.message)
     } finally {
-      setBusy('')
+      if (loadRequest.current === requestId) setBusy('')
     }
   }, [])
 
@@ -122,6 +127,7 @@ function StrategyEditor({ navigate }) {
     setSource(adjusted)
     setMetadata(parseMetadata(adjusted))
     setCompilation(null)
+    setError(null)
     setNotice(null)
   }
 
@@ -131,6 +137,7 @@ function StrategyEditor({ navigate }) {
     setSource(nextSource)
     setMetadata(parseMetadata(nextSource))
     setCompilation(null)
+    setError(null)
     setNotice(null)
   }
 
@@ -212,6 +219,13 @@ function StrategyEditor({ navigate }) {
 
   const parameterEntries = useMemo(() => Object.entries(schema?.properties || {}), [schema])
   const selectedDataset = useMemo(() => datasets.find(item => item.id === datasetId) || null, [datasets, datasetId])
+  const sourceStatus = isExactSavedSource
+    ? { kind: 'saved', title: `Saved immutable version ${saved.version}`, detail: 'This exact source is ready to run.' }
+    : compilation?.ok
+      ? { kind: 'valid', title: 'Validated draft', detail: 'Save this exact source before running it.' }
+      : compilation?.ok === false
+        ? { kind: 'invalid', title: 'Draft has compiler errors', detail: 'Resolve the diagnostics before saving or running.' }
+        : { kind: 'draft', title: 'Unsaved draft', detail: 'Validate the edited source, then save an immutable version.' }
 
   return (
     <div className="strategy-workspace-grid">
@@ -276,10 +290,14 @@ function StrategyEditor({ navigate }) {
 
         <div className="strategy-actions">
           <button type="button" onClick={validate} disabled={Boolean(busy)}>Validate / Compile</button>
-          <button type="button" onClick={save} disabled={Boolean(busy) || !source}>Save version</button>
+          <button type="button" onClick={save} disabled={Boolean(busy) || !source || compilation?.ok === false}>Save version</button>
           <button type="button" className="primary" onClick={run} disabled={Boolean(busy) || !isExactSavedSource || !selectedDataset?.currentSnapshot?.id}>Run with selected snapshot</button>
         </div>
 
+        <div className={`strategy-source-status strategy-source-status-${sourceStatus.kind}`} aria-live="polite">
+          <strong>{sourceStatus.title}</strong>
+          <span>{sourceStatus.detail}</span>
+        </div>
         {busy && <div className="inline-notice" aria-live="polite">{busy}…</div>}
         {error && <div className="error-message">{error}</div>}
         {notice && <div className="success-banner">{notice}</div>}
@@ -340,7 +358,7 @@ function StrategyEditor({ navigate }) {
           <h3 id="run-settings-title">Backtest dataset and cash</h3>
           <p className="workbench-help">The selected immutable snapshot fixes the symbol, timeframe, date range, bars, provenance, and hash.</p>
           <div>
-            <label className="run-dataset-select"><span>Immutable dataset snapshot</span><select value={datasetId} onChange={event => setDatasetId(event.target.value)}><option value="">Choose a dataset</option>{datasets.map(item => <option key={item.id} value={item.id}>{item.provider.kind === 'demo' ? '[SYNTHETIC DEMO]' : item.provider.kind === 'csv' ? '[CSV IMPORT]' : '[REAL PROVIDER]'} {item.name} · {item.symbol} {item.timeframe}</option>)}</select></label>
+            <label className="run-dataset-select"><span>Immutable dataset snapshot</span><select value={datasetId} onChange={event => setDatasetId(event.target.value)}><option value="">Choose a dataset</option>{datasets.map(item => <option key={item.id} value={item.id}>[{sourceBadgeLabel(item.provider.kind)}] {item.name} · {item.symbol} {item.timeframe}</option>)}</select></label>
             <label><span>Starting cash</span><input type="number" min="100" value={runForm.startingCash} onChange={event => setRunForm(previous => ({ ...previous, startingCash: event.target.value }))} /></label>
           </div>
           {selectedDataset ? <DatasetIdentity dataset={selectedDataset} /> : <div className="inline-notice">No dataset selected. Create or import one in Datasets.</div>}
