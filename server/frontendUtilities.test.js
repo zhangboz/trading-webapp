@@ -36,6 +36,28 @@ test('strategy schema changes reset parameters and discard renamed or removed ke
   assert.equal(Object.hasOwn(next, 'oldPeriod'), false);
 });
 
+test('saving a compatible strategy schema preserves the user parameter choices', async () => {
+  const { reconcileParametersForSchema } = await import(parameterModuleUrl);
+  const next = reconcileParametersForSchema({
+    type: 'object',
+    properties: {
+      fastPeriod: { type: 'integer', default: 10 },
+      slowPeriod: { type: 'integer', default: 30 },
+      newlyAdded: { type: 'number', default: 0.5 }
+    }
+  }, {
+    fastPeriod: '15',
+    slowPeriod: '45',
+    removedParameter: '999'
+  });
+
+  assert.deepEqual(next, {
+    fastPeriod: '15',
+    slowPeriod: '45',
+    newlyAdded: '0.5'
+  });
+});
+
 test('run identity utilities expose shortened IDs and reproduction relationships', async () => {
   const { reproductionRelationship, shortRunId } = await import(runIdentityModuleUrl);
   const id = 'bt_20260718010203000_abcdef12';

@@ -1,53 +1,99 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getBacktest, listBacktests, reproduceBacktest } from '../services/api'
-import { downsampleSeries, seriesBounds } from '../utils/chartSeries'
 import { reproductionRelationship, shortRunId } from '../utils/runIdentity'
 import { marketDataSourceKind } from '../utils/sourceProvenance'
+import BacktestPerformanceChart from './BacktestPerformanceChart'
 import { SourceBadge } from './DatasetWorkbench'
 
 const FILL_PAGE_SIZE = 50
 
 function percent(value) {
-  return value == null ? 'n/a' : `${(Number(value) * 100).toFixed(2)}%`
+  return value == null || !Number.isFinite(Number(value))
+    ? 'Not available'
+    : `${(Number(value) * 100).toFixed(2)}%`
 }
 
 function number(value, digits = 2) {
-  return value == null ? 'n/a' : Number(value).toFixed(digits)
+  return value == null || !Number.isFinite(Number(value))
+    ? 'Not available'
+    : Number(value).toFixed(digits)
 }
 
 function money(value) {
-  return value == null ? 'n/a' : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(value)
+  return value == null || !Number.isFinite(Number(value))
+    ? 'Not available'
+    : new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(value)
 }
 
 function timestamp(value) {
-  if (!value) return 'unknown time'
-  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(value))
+  if (!value) return 'Unknown time'
+  return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
 }
 
-function Sparkline({ values, color, label, invert = false }) {
-  const path = useMemo(() => {
-    if (!values?.length) return ''
-    const points = downsampleSeries(values)
-    const bounds = seriesBounds(points)
-    if (!bounds) return ''
-    const { minimum, maximum } = bounds
-    const range = maximum - minimum || 1
-    const lastIndex = Math.max(1, values.length - 1)
-    return points.map((point, index) => {
-      const x = point.index / lastIndex * 100
-      const value = point.value
-      const ratio = (value - minimum) / range
-      const y = (invert ? ratio : 1 - ratio) * 36 + 2
-      return `${index === 0 ? 'M' : 'L'} ${x.toFixed(3)} ${y.toFixed(3)}`
-    }).join(' ')
-  }, [values, invert])
+function resultVerdict(metrics) {
+  const excess = Number(metrics?.excessReturn)
+  if (!Number.isFinite(excess)) {
+    return {
+      tone: 'neutral',
+      title: 'Benchmark comparison is unavailable.',
+      detail: 'This run does not contain enough benchmark evidence for a reliable comparison.'
+    }
+  }
+  const difference = Math.abs(excess * 100).toFixed(2)
+  if (excess > 0.0000001) {
+    return {
+      tone: 'positive',
+      title: `Beat buy-and-hold by ${difference} percentage points.`,
+      detail: 'The strategy finished ahead of holding the asset over the same historical period.'
+    }
+  }
+  if (excess < -0.0000001) {
+    return {
+      tone: 'negative',
+      title: `Underperformed buy-and-hold by ${difference} percentage points.`,
+      detail: 'Simply holding the asset would have produced the stronger historical result.'
+    }
+  }
+  return {
+    tone: 'neutral',
+    title: 'Finished level with buy-and-hold.',
+    detail: 'The strategy and benchmark produced nearly the same historical return.'
+  }
+}
+
+function warningTitle(warning) {
+  const titles = {
+    INSUFFICIENT_RETURN_OBSERVATIONS: 'Risk ratios have limited evidence',
+    ZERO_RETURN_VARIANCE: 'Sharpe ratio cannot be interpreted',
+    NO_DOWNSIDE_DEVIATION: 'Sortino ratio cannot be interpreted',
+    TOO_FEW_COMPLETED_ROUND_TRIPS: 'Trade statistics are fragile',
+    UNDERPERFORMS_BUY_AND_HOLD: 'The simpler benchmark won'
+  }
+  return titles[warning.code] || warning.code.replaceAll('_', ' ').toLowerCase()
+}
+
+function MetricCard({ label, value, emphasis = false }) {
   return (
-    <div className="result-chart">
+    <div className={emphasis ? 'metric-card metric-card-emphasis' : 'metric-card'}>
       <span>{label}</span>
-      <svg viewBox="0 0 100 40" role="img" aria-label={label} preserveAspectRatio="none">
-        <path d={path} fill="none" stroke={color} strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
-      </svg>
+      <strong>{value}</strong>
     </div>
+  )
+}
+
+function MetricGroup({ title, items }) {
+  return (
+    <section className="metric-group">
+      <h3>{title}</h3>
+      <dl>
+        {items.map(([label, value]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
   )
 }
 
@@ -62,20 +108,30 @@ function FillLedger({ fills }) {
   return (
     <section className="fill-ledger" aria-labelledby="fill-ledger-title">
       <div className="fill-ledger-heading">
-        <h3 id="fill-ledger-title">Complete fill ledger</h3>
-        {fills.length > FILL_PAGE_SIZE && <span>{fills.length} fills · page {visiblePage} of {pageCount}</span>}
+        <div>
+          <p className="card-title">Trading activity</p>
+          <h3 id="fill-ledger-title">Fill ledger</h3>
+        </div>
+        <span>{fills.length} fills{fills.length > FILL_PAGE_SIZE ? ` · page ${visiblePage} of ${pageCount}` : ''}</span>
       </div>
       <div className="strategy-table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>Side</th><th>Signal</th><th>Executed</th><th>Qty</th><th>Price</th><th>Fees</th><th>Realized P&amp;L</th></tr></thead>
+          <thead>
+            <tr><th>ID</th><th>Side</th><th>Signal</th><th>Executed</th><th>Qty</th><th>Price</th><th>Fees</th><th>Realized P&amp;L</th></tr>
+          </thead>
           <tbody>
             {visibleFills.length ? visibleFills.map(fill => (
               <tr key={fill.id}>
-                <td>{fill.id}</td><td className={`trade-side-${fill.side}`}>{fill.side}</td>
-                <td>{fill.signalTimestamp}</td><td>{fill.executedAt}</td><td>{fill.quantity}</td>
-                <td>{money(fill.price)}</td><td>{money(fill.fees.total)}</td><td>{fill.realizedPnl == null ? '—' : money(fill.realizedPnl)}</td>
+                <td>{fill.id}</td>
+                <td className={`trade-side-${fill.side}`}>{fill.side}</td>
+                <td>{fill.signalTimestamp}</td>
+                <td>{fill.executedAt}</td>
+                <td>{fill.quantity}</td>
+                <td>{money(fill.price)}</td>
+                <td>{money(fill.fees?.total)}</td>
+                <td>{fill.realizedPnl == null ? '—' : money(fill.realizedPnl)}</td>
               </tr>
-            )) : <tr><td colSpan="8">No fills for this run.</td></tr>}
+            )) : <tr><td colSpan="8">No fills were generated in this run.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -90,28 +146,109 @@ function FillLedger({ fills }) {
   )
 }
 
-function RunHistory({ runs, navigate, loading }) {
+function RunHistory({ runs, navigate, loading, error }) {
+  const [search, setSearch] = useState('')
+  const [state, setState] = useState('all')
+  const [sort, setSort] = useState('newest')
+  const visibleRuns = useMemo(() => {
+    const needle = search.trim().toLowerCase()
+    const matches = runs.filter(run => {
+      const searchable = [
+        run.strategy?.name,
+        run.strategy?.id,
+        run.symbol,
+        run.id,
+        run.data?.datasetId
+      ].filter(Boolean).join(' ').toLowerCase()
+      return (state === 'all' || run.state === state) && (!needle || searchable.includes(needle))
+    })
+    return [...matches].sort((left, right) => {
+      if (sort === 'return') return Number(right.metrics?.totalReturn ?? -Infinity) - Number(left.metrics?.totalReturn ?? -Infinity)
+      if (sort === 'excess') return Number(right.metrics?.excessReturn ?? -Infinity) - Number(left.metrics?.excessReturn ?? -Infinity)
+      if (sort === 'drawdown') return Number(left.metrics?.maximumDrawdown ?? Infinity) - Number(right.metrics?.maximumDrawdown ?? Infinity)
+      return new Date(right.timestamps?.createdAt || 0) - new Date(left.timestamps?.createdAt || 0)
+    })
+  }, [runs, search, sort, state])
+
   return (
     <section className="run-history card" aria-labelledby="run-history-title">
-      <div className="card-heading-row">
-        <h2 id="run-history-title" className="card-title">Recent runs</h2>
-        <span className="count-badge">{runs.length}</span>
+      <div className="run-history-heading">
+        <div>
+          <p className="workflow-eyebrow">Results</p>
+          <h2 id="run-history-title">50 most recent backtests</h2>
+          <p className="workbench-help">Search, filter, and sort the latest 50 runs. Exact source and dataset evidence remain attached to every run.</p>
+        </div>
+        <span className="count-badge">{visibleRuns.length} of {runs.length}</span>
       </div>
-      {loading && <p className="workbench-help">Loading runs…</p>}
-      {!loading && runs.length === 0 && <div className="empty-card-state"><p>No backtests yet</p><span>Save and run a strategy first.</span></div>}
+      <div className="run-history-controls">
+        <label>
+          <span>Search</span>
+          <input value={search} onChange={event => setSearch(event.target.value)} placeholder="Strategy, symbol, dataset, or run" />
+        </label>
+        <label>
+          <span>Status</span>
+          <select value={state} onChange={event => setState(event.target.value)}>
+            <option value="all">All runs</option>
+            <option value="completed">Completed</option>
+            <option value="failed">Failed</option>
+            <option value="running">Running</option>
+            <option value="queued">Queued</option>
+          </select>
+        </label>
+        <label>
+          <span>Sort</span>
+          <select value={sort} onChange={event => setSort(event.target.value)}>
+            <option value="newest">Newest first</option>
+            <option value="return">Highest return</option>
+            <option value="excess">Best vs benchmark</option>
+            <option value="drawdown">Lowest drawdown</option>
+          </select>
+        </label>
+      </div>
+      {error && <div className="error-message" role="alert">{error}</div>}
+      {loading && <p className="workbench-help" role="status">Loading runs…</p>}
+      {!loading && !error && runs.length === 0 && (
+        <div className="empty-card-state"><p>No backtests yet</p><span>Configure a strategy, choose data, and run your first test.</span></div>
+      )}
+      {!loading && !error && runs.length > 0 && visibleRuns.length === 0 && (
+        <div className="empty-card-state"><p>No runs match these filters</p><span>Try a broader search or another status.</span></div>
+      )}
       <div className="run-history-list">
-        {runs.map(run => (
-          <button type="button" key={run.id} onClick={() => navigate({ page: 'runs', runId: run.id })}>
-            <span className={`run-state run-state-${run.state}`}>{run.state}</span>
-            <strong>{run.strategy.name || run.strategy.id} · v{run.strategy.version}</strong>
-            <span>{run.symbol} · {run.dateRange.start} to {run.dateRange.end}</span>
-            <span>{run.metrics ? `${percent(run.metrics.totalReturn)} return · ${run.metrics.fillCount ?? run.metrics.tradeCount} fills` : run.failure?.message}</span>
-            <span>{timestamp(run.timestamps?.createdAt)} · run {shortRunId(run.id)}</span>
-            <code>source {run.strategy.contentHash?.slice(0, 12) || 'legacy'}</code>
-            <code>dataset {run.data.datasetId || 'legacy-cache'} · snapshot {run.data.snapshot?.id?.slice(0, 16) || 'unavailable'}</code>
-            {reproductionRelationship(run) && <span>{reproductionRelationship(run)}</span>}
-          </button>
-        ))}
+        {visibleRuns.map(run => {
+          const metrics = run.metrics
+          return (
+            <article className="run-history-row" key={run.id}>
+              <button
+                type="button"
+                className="run-history-open"
+                onClick={() => navigate({ page: 'runs', runId: run.id, fromRun: run.id })}
+              >
+                <span className={`run-state run-state-${run.state}`}>{run.state}</span>
+                <span className="run-history-primary">
+                  <strong>{run.strategy.name || run.strategy.id}</strong>
+                  <span>{run.symbol} · {run.dateRange.start} to {run.dateRange.end}</span>
+                </span>
+                <span className="run-history-stats">
+                  <span><small>Return</small><strong>{percent(metrics?.totalReturn)}</strong></span>
+                  <span><small>Vs benchmark</small><strong>{percent(metrics?.excessReturn)}</strong></span>
+                  <span><small>Fills</small><strong>{metrics?.fillCount ?? metrics?.tradeCount ?? '—'}</strong></span>
+                </span>
+                <span className="run-history-date">{timestamp(run.timestamps?.createdAt)}</span>
+              </button>
+              <details className="run-history-technical">
+                <summary>Run evidence</summary>
+                <dl>
+                  <div><dt>Run</dt><dd>{shortRunId(run.id)}</dd></div>
+                  <div><dt>Strategy version</dt><dd>v{run.strategy.version}</dd></div>
+                  <div><dt>Source hash</dt><dd><code>{run.strategy.contentHash || 'Legacy run'}</code></dd></div>
+                  <div><dt>Dataset</dt><dd>{run.data.datasetId || 'Legacy cache'}</dd></div>
+                  <div><dt>Snapshot</dt><dd><code>{run.data.snapshot?.id || 'Unavailable'}</code></dd></div>
+                </dl>
+                {reproductionRelationship(run) && <p>{reproductionRelationship(run)}</p>}
+              </details>
+            </article>
+          )
+        })}
       </div>
     </section>
   )
@@ -122,16 +259,17 @@ function BacktestRuns({ runId, navigate }) {
   const [run, setRun] = useState(null)
   const [listLoading, setListLoading] = useState(true)
   const [detailLoading, setDetailLoading] = useState(Boolean(runId))
-  const [error, setError] = useState(null)
+  const [listError, setListError] = useState(null)
+  const [detailError, setDetailError] = useState(null)
   const [reproducing, setReproducing] = useState(false)
 
   const refreshRuns = useCallback(async () => {
     setListLoading(true)
     try {
       setRuns(await listBacktests(50))
-      setError(null)
+      setListError(null)
     } catch (requestError) {
-      setError(requestError.message)
+      setListError(requestError.message)
     } finally {
       setListLoading(false)
     }
@@ -147,15 +285,15 @@ function BacktestRuns({ runId, navigate }) {
     }
     setRun(null)
     setDetailLoading(true)
-    setError(null)
+    setDetailError(null)
     getBacktest(runId)
       .then(result => {
         if (!active) return
         setRun(result)
-        setError(null)
+        setDetailError(null)
       })
       .catch(requestError => {
-        if (active) setError(requestError.message)
+        if (active) setDetailError(requestError.message)
       })
       .finally(() => {
         if (active) setDetailLoading(false)
@@ -163,9 +301,9 @@ function BacktestRuns({ runId, navigate }) {
     return () => { active = false }
   }, [runId])
 
-  if (!runId) return <RunHistory runs={runs} navigate={navigate} loading={listLoading} />
-  if (detailLoading) return <div className="card workbench-loading">Loading result…</div>
-  if (error) return <div className="error-message">{error}</div>
+  if (!runId) return <RunHistory runs={runs} navigate={navigate} loading={listLoading} error={listError} />
+  if (detailLoading) return <div className="card workbench-loading" role="status">Loading result…</div>
+  if (detailError && !run) return <div className="error-message">{detailError}</div>
   if (!run) return null
 
   const report = run.report
@@ -173,34 +311,47 @@ function BacktestRuns({ runId, navigate }) {
   const fills = report?.fills || report?.trades || []
   const equity = report?.histories?.equity || []
   const warnings = report?.warnings || []
+  const verdict = resultVerdict(metrics)
   const providerKind = marketDataSourceKind(report?.marketData)
   const datasetEvidence = report?.marketData?.dataset
   const tiingoCacheEvidence = datasetEvidence?.providerId === 'tiingo-eod' ? datasetEvidence.providerMetadata?.cache : null
-  const metricItems = [
-    ['Strategy return', percent(metrics?.totalReturn)],
-    ['Buy & hold', percent(metrics?.buyAndHoldReturn)],
-    ['Excess return', percent(metrics?.excessReturn)],
+  const context = {
+    strategyId: run.strategy.id,
+    version: run.strategy.version,
+    datasetId: run.data.datasetId,
+    snapshotId: run.data.snapshot?.id,
+    fromRun: run.id
+  }
+  const performanceItems = [
     ['Annualized return', percent(metrics?.annualizedReturn)],
-    ['Max drawdown', percent(metrics?.maximumDrawdown)],
-    ['Sharpe ratio', number(metrics?.sharpeRatio)],
-    ['Sortino ratio', number(metrics?.sortinoRatio)],
-    ['Market exposure', percent(metrics?.exposurePercentage)],
     ['Ending equity', money(metrics?.endingEquity)],
-    ['Total fees', money(metrics?.totalFees)],
-    ['Fills', String(metrics?.fillCount ?? metrics?.tradeCount ?? 0)],
+    ['Starting cash', money(run.startingCash)]
+  ]
+  const riskItems = [
+    ['Annualized volatility', percent(metrics?.annualizedVolatility)],
+    ['Sortino ratio', number(metrics?.sortinoRatio)],
+    ['Calmar ratio', number(metrics?.calmarRatio)],
+    ['Longest drawdown', metrics?.maximumDrawdownDurationBars == null ? 'Not available' : `${metrics.maximumDrawdownDurationBars} bars`]
+  ]
+  const activityItems = [
     ['Completed round trips', String(metrics?.completedRoundTrips ?? 0)],
-    ['Win rate', percent(metrics?.winRate)]
+    ['Win rate', percent(metrics?.winRate)],
+    ['Market exposure', percent(metrics?.exposurePercentage)],
+    ['Turnover', number(metrics?.turnover)],
+    ['Total fees', money(metrics?.totalFees)],
+    ['Modeled slippage', money(metrics?.modeledSlippage)],
+    ['Average holding time', metrics?.averageHoldingPeriodBars == null ? 'Not available' : `${number(metrics.averageHoldingPeriodBars, 1)} bars`]
   ]
 
   const reproduce = async () => {
     setReproducing(true)
-    setError(null)
+    setDetailError(null)
     try {
       const next = await reproduceBacktest(run.id)
       await refreshRuns()
-      navigate({ page: 'runs', runId: next.id })
+      navigate({ page: 'runs', runId: next.id, fromRun: run.id })
     } catch (requestError) {
-      setError(requestError.message)
+      setDetailError(requestError.message)
     } finally {
       setReproducing(false)
     }
@@ -208,77 +359,114 @@ function BacktestRuns({ runId, navigate }) {
 
   return (
     <article className="run-result card" aria-labelledby="run-result-title">
-      <div className="run-result-heading">
-        <button type="button" className="back-link" onClick={() => navigate({ page: 'runs' })}>← Run history</button>
+      <button type="button" className="back-link" onClick={() => navigate({ page: 'runs' })}>← Backtest history</button>
+
+      <header className={`result-hero result-hero-${verdict.tone}`}>
         <div>
-          <p className="card-title">Dedicated result</p>
-          <h2 id="run-result-title">{run.strategy.name} · {run.symbol}</h2>
-          <p>Version {run.strategy.version} · <code>{run.strategy.contentHash || 'legacy run (no source snapshot)'}</code></p>
+          <p className="workflow-eyebrow">Result · {run.strategy.name} · {run.symbol}</p>
+          <h2 id="run-result-title">{verdict.title}</h2>
+          <p>{verdict.detail}</p>
+          <span className="result-source-summary">
+            <SourceBadge kind={providerKind} />
+            {run.dateRange.start} to {run.dateRange.end} · strategy v{run.strategy.version}
+          </span>
+          {providerKind === 'demo' && <strong className="result-demo-warning">Synthetic demo data — not real market history</strong>}
         </div>
         <span className={`run-state run-state-${run.state}`}>{run.state}</span>
-      </div>
+      </header>
 
-      <section className={`run-dataset-proof ${providerKind === 'demo' ? 'dataset-identity-demo' : ''}`}>
-        <SourceBadge kind={providerKind} />
-        {providerKind === 'demo' && <strong>SYNTHETIC DEMO DATA — NOT REAL MARKET HISTORY</strong>}
-        <span>Dataset {run.data.datasetId || report?.marketData?.dataset?.id || 'legacy-cache'}</span>
-        <span>Immutable snapshot</span><code>{run.data.snapshot?.id || report?.marketData?.snapshotId}</code>
-        <span>Content hash</span><code>{run.data.snapshot?.hash || report?.marketData?.hash}</code>
-        {datasetEvidence?.providerId === 'tiingo-eod' && <><span>Tiingo · {datasetEvidence.adjustmentStatus} · retrieved {datasetEvidence.retrievedAt}</span><span>{report.marketData.firstTimestamp?.slice(0, 10)} → {report.marketData.lastTimestamp?.slice(0, 10)}</span><span>Acquisition cache: {tiingoCacheEvidence?.status || 'recorded'} · {tiingoCacheEvidence?.upstreamRequestCount ?? 0} upstream call(s) for the immutable revision</span></>}
-      </section>
-      <p className="research-performance-disclaimer">Historical backtest profitability is not evidence of future profit.</p>
+      {detailError && <div className="error-message">{detailError}</div>}
+      {run.state === 'failed' && <div className="error-message">{run.failure?.message || 'This run failed.'}</div>}
 
-      {error && <div className="error-message">{error}</div>}
-      {run.state === 'failed' && <div className="error-message">{run.failure?.code}: {run.failure?.message}</div>}
       {report && (
         <>
-          {warnings.length > 0 && (
-            <section className="backtest-warning-panel" aria-labelledby="backtest-warnings-title">
-              <div className="fill-ledger-heading">
-                <div><p className="card-title">Evidence checks</p><h3 id="backtest-warnings-title">Research warnings</h3></div>
-                <span className="count-badge">{warnings.length}</span>
+          <section className="result-core-metrics" aria-label="Core backtest metrics">
+            <MetricCard label="Strategy return" value={percent(metrics?.totalReturn)} emphasis />
+            <MetricCard label="Buy-and-hold" value={percent(metrics?.buyAndHoldReturn)} emphasis />
+            <MetricCard label="Excess return" value={percent(metrics?.excessReturn)} emphasis />
+            <MetricCard label="Maximum drawdown" value={percent(metrics?.maximumDrawdown)} />
+            <MetricCard label="Sharpe ratio" value={number(metrics?.sharpeRatio)} />
+            <MetricCard label="Ending equity" value={money(metrics?.endingEquity)} />
+          </section>
+
+          <nav className="result-actions" aria-label="Result actions">
+            <button type="button" className="primary-action" onClick={() => navigate({ page: 'strategies', ...context, workflowStep: 'strategy' })}>Edit and rerun</button>
+            <button type="button" onClick={() => navigate({ page: 'experiments', ...context, workflowStep: 'robustness' })}>Test robustness</button>
+            <button type="button" onClick={() => navigate({ page: 'strategies', strategyId: run.strategy.id, version: run.strategy.version, fromRun: run.id })}>Open strategy</button>
+          </nav>
+
+          <BacktestPerformanceChart history={equity} benchmarkReturn={metrics?.buyAndHoldReturn} />
+
+          <section className={warnings.length ? 'result-cautions has-warnings' : 'result-cautions'} aria-labelledby="result-cautions-title">
+            <div>
+              <p className="card-title">What should I distrust?</p>
+              <h3 id="result-cautions-title">{warnings.length ? `${warnings.length} research caution${warnings.length === 1 ? '' : 's'}` : 'No automated warnings'}</h3>
+              <p>{warnings.length ? 'These checks do not invalidate the run, but they reduce how much confidence to place in it.' : 'Automated checks found no obvious evidence gaps. Historical performance can still fail out of sample.'}</p>
+            </div>
+            {warnings.length > 0 && (
+              <div className="result-warning-list">
+                {warnings.map(warning => (
+                  <article key={`${warning.code}-${JSON.stringify(warning.evidence)}`}>
+                    <strong>{warningTitle(warning)}</strong>
+                    <p>{warning.message}</p>
+                    {warning.evidence && <details><summary>Warning evidence</summary><pre>{JSON.stringify(warning.evidence, null, 2)}</pre></details>}
+                  </article>
+                ))}
               </div>
-              {warnings.map(warning => (
-                <article key={`${warning.code}-${JSON.stringify(warning.evidence)}`}>
-                  <strong>{warning.code.replaceAll('_', ' ')}</strong>
-                  <p>{warning.message}</p>
-                  {warning.evidence && <code>{JSON.stringify(warning.evidence)}</code>}
-                </article>
-              ))}
-            </section>
-          )}
+            )}
+          </section>
 
-          <div className="result-metrics" aria-label="Backtest result metrics">
-            {metricItems.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}
-          </div>
-
-          <div className="result-context">
-            <div><span>Parameters</span><code>{JSON.stringify(run.strategy.parameters)}</code></div>
-            <div><span>Requested range</span><strong>{run.dateRange.start} → {run.dateRange.end}</strong></div>
-            <div><span>Engine</span><strong>{run.engine.id} v{run.engine.version}</strong></div>
-            <button type="button" onClick={reproduce} disabled={reproducing || !run.sourceSnapshot}>
-              {!run.sourceSnapshot ? 'Legacy run not reproducible' : (reproducing ? 'Reproducing…' : 'Reproduce from snapshot')}
-            </button>
-          </div>
-
-          <div className="result-charts">
-            <Sparkline values={equity.map(point => point.equity)} color="#56d364" label="Equity curve" />
-            <Sparkline values={equity.map(point => point.drawdown)} color="#ff7b72" label="Drawdown" invert />
+          <div className="metric-groups">
+            <MetricGroup title="Performance" items={performanceItems} />
+            <MetricGroup title="Risk" items={riskItems} />
+            <MetricGroup title="Trading activity" items={activityItems} />
           </div>
 
           <FillLedger fills={fills} />
 
-          <div className="result-details-grid">
-            <details open><summary>Assumptions</summary><ul>{report.assumptions.map(item => <li key={item}>{item}</li>)}</ul></details>
-            <details><summary>Data provenance</summary><pre>{JSON.stringify(report.marketData.provenance, null, 2)}</pre></details>
-            {report.sourceSnapshot ? (
-              <details><summary>Exact source snapshot</summary><p>{report.sourceSnapshot.language} v{report.sourceSnapshot.languageVersion} · {report.sourceSnapshot.contentHash}</p><pre>{report.sourceSnapshot.source}</pre></details>
-            ) : (
-              <details><summary>Exact source snapshot</summary><p>This legacy v1 run predates source snapshots.</p></details>
-            )}
-            <details><summary>JSON report</summary><pre>{JSON.stringify(report, null, 2)}</pre></details>
-            <details><summary>Markdown report</summary><pre>{report.markdown}</pre></details>
-          </div>
+          <details className="technical-evidence">
+            <summary>
+              <span>Technical evidence</span>
+              <small>Dataset proof, hashes, assumptions, engine, source, and raw reports</small>
+            </summary>
+            <div className="technical-evidence-content">
+              <section className={`run-dataset-proof ${providerKind === 'demo' ? 'dataset-identity-demo' : ''}`}>
+                <SourceBadge kind={providerKind} />
+                {providerKind === 'demo' && <strong>Synthetic demo data — not real market history</strong>}
+                <span>Dataset</span><code>{run.data.datasetId || datasetEvidence?.id || 'Legacy cache'}</code>
+                <span>Immutable snapshot</span><code>{run.data.snapshot?.id || report.marketData?.snapshotId || 'Unavailable'}</code>
+                <span>Content hash</span><code>{run.data.snapshot?.hash || report.marketData?.hash || 'Unavailable'}</code>
+                {datasetEvidence?.providerId === 'tiingo-eod' && (
+                  <>
+                    <span>Tiingo · {datasetEvidence.adjustmentStatus} · retrieved {datasetEvidence.retrievedAt}</span>
+                    <span>{report.marketData.firstTimestamp?.slice(0, 10)} → {report.marketData.lastTimestamp?.slice(0, 10)}</span>
+                    <span>Acquisition cache: {tiingoCacheEvidence?.status || 'recorded'} · {tiingoCacheEvidence?.upstreamRequestCount ?? 0} upstream call(s)</span>
+                  </>
+                )}
+              </section>
+              <dl className="result-technical-summary">
+                <div><dt>Parameters</dt><dd><code>{JSON.stringify(run.strategy.parameters)}</code></dd></div>
+                <div><dt>Requested range</dt><dd>{run.dateRange.start} → {run.dateRange.end}</dd></div>
+                <div><dt>Engine</dt><dd>{run.engine.id} v{run.engine.version}</dd></div>
+                <div><dt>Source hash</dt><dd><code>{run.strategy.contentHash || 'Legacy run'}</code></dd></div>
+              </dl>
+              <button type="button" onClick={reproduce} disabled={reproducing || !run.sourceSnapshot}>
+                {!run.sourceSnapshot ? 'Legacy run cannot be reproduced exactly' : (reproducing ? 'Reproducing…' : 'Reproduce exact run')}
+              </button>
+              <div className="result-details-grid">
+                <details><summary>Assumptions</summary><ul>{(report.assumptions || []).map(item => <li key={item}>{item}</li>)}</ul></details>
+                <details><summary>Data provenance</summary><pre>{JSON.stringify(report.marketData?.provenance, null, 2)}</pre></details>
+                {report.sourceSnapshot ? (
+                  <details><summary>Exact source snapshot</summary><p>{report.sourceSnapshot.language} v{report.sourceSnapshot.languageVersion} · {report.sourceSnapshot.contentHash}</p><pre>{report.sourceSnapshot.source}</pre></details>
+                ) : (
+                  <details><summary>Exact source snapshot</summary><p>This legacy run predates source snapshots.</p></details>
+                )}
+                <details><summary>JSON report</summary><pre>{JSON.stringify(report, null, 2)}</pre></details>
+                <details><summary>Markdown report</summary><pre>{report.markdown}</pre></details>
+              </div>
+            </div>
+          </details>
+          <p className="research-performance-disclaimer">Historical backtest profitability is not evidence of future profit.</p>
         </>
       )}
     </article>

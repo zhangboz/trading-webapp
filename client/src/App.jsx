@@ -15,39 +15,10 @@ import { usePriceCache } from './hooks/usePriceCache'
 import { useTimeMachine } from './hooks/useTimeMachine'
 import { useTransactions } from './hooks/useTransactions'
 import { postOrder } from './services/api'
+import { buildAppHash, parseAppRoute } from './utils/appRoute'
 import { formatLocalDate } from './utils/localDate'
 
 const today = () => formatLocalDate(new Date())
-
-function parseRoute() {
-  const path = window.location.hash.replace(/^#\/?/, '')
-  if (path === 'strategies') return { page: 'strategies' }
-  if (path === 'runs') return { page: 'runs' }
-  if (path.startsWith('runs/')) return { page: 'runs', runId: decodeURIComponent(path.slice(5)) }
-  if (path === 'experiments') return { page: 'experiments' }
-  if (path.startsWith('experiments/')) return { page: 'experiments', experimentId: decodeURIComponent(path.slice(12)) }
-  if (path === 'portfolio-strategies') return { page: 'portfolio-strategies' }
-  if (path.startsWith('portfolio-strategies/')) return {
-    page: 'portfolio-strategies',
-    portfolioRunId: decodeURIComponent(path.slice(21))
-  }
-  if (path === 'datasets') return { page: 'datasets' }
-  if (path.startsWith('datasets/')) return { page: 'datasets', datasetId: decodeURIComponent(path.slice(9)) }
-  return { page: 'trade' }
-}
-
-function routeHash(route) {
-  if (route.page === 'strategies') return '#/strategies'
-  if (route.page === 'runs' && route.runId) return `#/runs/${encodeURIComponent(route.runId)}`
-  if (route.page === 'runs') return '#/runs'
-  if (route.page === 'experiments' && route.experimentId) return `#/experiments/${encodeURIComponent(route.experimentId)}`
-  if (route.page === 'experiments') return '#/experiments'
-  if (route.page === 'portfolio-strategies' && route.portfolioRunId) return `#/portfolio-strategies/${encodeURIComponent(route.portfolioRunId)}`
-  if (route.page === 'portfolio-strategies') return '#/portfolio-strategies'
-  if (route.page === 'datasets' && route.datasetId) return `#/datasets/${encodeURIComponent(route.datasetId)}`
-  if (route.page === 'datasets') return '#/datasets'
-  return '#/'
-}
 
 function findPricePoint(data, isoTime) {
   if (!data?.length) return null
@@ -78,7 +49,7 @@ function createQuote(symbol, data, point, source) {
 }
 
 function App() {
-  const [route, setRoute] = useState(parseRoute)
+  const [route, setRoute] = useState(() => parseAppRoute(window.location.hash))
   const [selectedStock, setSelectedStock] = useState(null)
   const [stockHistory, setStockHistory] = useState(null)
   const [quote, setQuote] = useState(null)
@@ -92,13 +63,13 @@ function App() {
   const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
-    const onHashChange = () => setRoute(parseRoute())
+    const onHashChange = () => setRoute(parseAppRoute(window.location.hash))
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
   }, [])
 
   const navigate = useCallback(nextRoute => {
-    const nextHash = routeHash(nextRoute)
+    const nextHash = buildAppHash(nextRoute)
     if (window.location.hash === nextHash) setRoute(nextRoute)
     else window.location.hash = nextHash
   }, [])
@@ -312,17 +283,37 @@ function App() {
     <div className="app">
       <header className="header">
         <div>
-          <h1>📈 Paper Trading</h1>
-          <span className="subtitle">$10,000 virtual starting balance</span>
+          <h1>Trading Lab</h1>
+          <span className="subtitle">
+            {route.page === 'trade'
+              ? '$10,000 virtual starting balance'
+              : 'Build, test, and challenge reproducible strategies'}
+          </span>
         </div>
         <nav className="app-navigation" aria-label="Primary navigation">
-          <button type="button" className={route.page === 'trade' ? 'active' : ''} onClick={() => navigate({ page: 'trade' })}>Paper trading</button>
-          <button type="button" className={route.page !== 'trade' ? 'active' : ''} onClick={() => navigate({ page: 'strategies' })}>Strategy workbench</button>
+          <button
+            type="button"
+            className={route.page === 'trade' ? 'active' : ''}
+            aria-current={route.page === 'trade' ? 'page' : undefined}
+            onClick={() => navigate({ page: 'trade' })}
+          >
+            Paper trading
+          </button>
+          <button
+            type="button"
+            className={route.page !== 'trade' ? 'active' : ''}
+            aria-current={route.page !== 'trade' ? 'page' : undefined}
+            onClick={() => navigate({ page: 'strategies' })}
+          >
+            Strategy workbench
+          </button>
         </nav>
-        <div className="header-badges">
-          {isDemoData && <span className="demo-badge">Demo market data</span>}
-          {timemachine.mode === 'historical' && <span className="historical-badge">📜 Backtesting Mode</span>}
-        </div>
+        {route.page === 'trade' && (
+          <div className="header-badges">
+            {isDemoData && <span className="demo-badge">Demo market data</span>}
+            {timemachine.mode === 'historical' && <span className="historical-badge">Backtesting mode</span>}
+          </div>
+        )}
       </header>
 
       {route.page === 'trade' ? <div className="main-layout">

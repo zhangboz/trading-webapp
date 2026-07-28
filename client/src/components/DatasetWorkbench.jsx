@@ -57,7 +57,7 @@ function SourceBadge({ kind }) {
   return <span className={`dataset-source-badge dataset-source-${normalizedKind}`}>{sourceBadgeLabel(normalizedKind)}</span>
 }
 
-function DatasetIdentity({ dataset, compact = false }) {
+function DatasetIdentity({ dataset, compact = false, showHash = !compact }) {
   if (!dataset) return null
   return <div className={`dataset-identity ${dataset.provider.kind === 'demo' ? 'dataset-identity-demo' : ''}`}>
     <div className="dataset-identity-heading">
@@ -72,7 +72,7 @@ function DatasetIdentity({ dataset, compact = false }) {
       {!compact && <>
         <div><dt>Adjustment</dt><dd>{dataset.adjustmentStatus}</dd></div>
         <div><dt>Retrieved</dt><dd>{dateTime(dataset.retrievedAt)}</dd></div>
-        <div><dt>Snapshot hash</dt><dd><code title={dataset.currentSnapshot?.hash}>{shortHash(dataset.currentSnapshot?.hash)}</code></dd></div>
+        {showHash && <div><dt>Snapshot hash</dt><dd><code title={dataset.currentSnapshot?.hash}>{shortHash(dataset.currentSnapshot?.hash)}</code></dd></div>}
       </>}
     </dl>
   </div>
@@ -325,8 +325,11 @@ function DatasetDetail({ datasetId, navigate, onChanged }) {
       <div><SourceBadge kind={dataset.provider.kind} /><h2>{dataset.name}</h2><p>{dataset.provider.label} · adapter v{dataset.provider.adapterVersion}</p></div>
       <div className="dataset-hero-market"><strong>{dataset.symbol}</strong><span>{dataset.timeframe}</span></div>
       {dataset.provider.kind === 'demo' && <div className="dataset-demo-wall">SYNTHETIC DEMO DATA — DO NOT INTERPRET AS REAL MARKET HISTORY</div>}
-      <DatasetIdentity dataset={dataset} />
-      <div className="dataset-hash-block"><span>Provider-specific dataset identity</span><code>{dataset.datasetIdentity}</code><span>Immutable current snapshot</span><code>{dataset.currentSnapshot.id}</code><code>{dataset.currentSnapshot.hash}</code></div>
+      <DatasetIdentity dataset={dataset} showHash={false} />
+      <details className="dataset-technical-identity">
+        <summary>Technical dataset identity</summary>
+        <div className="dataset-hash-block"><span>Provider-specific dataset identity</span><code>{dataset.datasetIdentity}</code><span>Immutable current snapshot</span><code>{dataset.currentSnapshot.id}</code><code>{dataset.currentSnapshot.hash}</code></div>
+      </details>
     </section>
 
     <QualityReport quality={quality} />
@@ -434,6 +437,7 @@ function DatasetWorkbench({ datasetId, navigate }) {
   const [datasets, setDatasets] = useState([])
   const [capabilities, setCapabilities] = useState(null)
   const [error, setError] = useState(null)
+  const [showAddData, setShowAddData] = useState(false)
   const refresh = useCallback(async () => {
     try {
       const [items, manifest] = await Promise.all([listDatasets(), getMarketDataProviderCapabilities()])
@@ -446,20 +450,30 @@ function DatasetWorkbench({ datasetId, navigate }) {
   if (datasetId) return <DatasetDetail datasetId={datasetId} navigate={navigate} onChanged={refresh} />
 
   return <div className="dataset-workbench-stack">
-    <section className="dataset-trust-banner">
-      <div><p className="card-title">Tiingo Free-Tier Historical Data and Local Cache v6</p><h2>Know exactly which bars your research used.</h2><p>Acquire genuine daily history within a guarded budget, then keep every backtest and experiment on immutable local snapshots.</p></div>
+    <section className="dataset-trust-banner dataset-trust-banner-compact">
+      <div><p className="card-title">Step 1 · Choose data</p><h2>Ready-to-use market data</h2><p>Pick an immutable dataset in Strategy Builder. Open a card here only when you need to inspect its history or evidence.</p></div>
       <div className="dataset-source-legend"><SourceBadge kind="demo" /><span>{counts.demo || 0}</span><SourceBadge kind="csv" /><span>{counts.csv || 0}</span><SourceBadge kind="real-provider" /><span>{counts['real-provider'] || 0}</span><SourceBadge kind="legacy" /><span>research records only</span></div>
+      <button className="dataset-add-action" type="button" onClick={() => setShowAddData(true)}>Add or refresh data</button>
     </section>
-    <div className="dataset-demo-wall">DEMO IS SYNTHETIC. CSV IMPORT DESCRIBES TRANSPORT, NOT LICENSING OR AUTHENTICITY. ONLY POSITIVELY PROVEN EXTERNAL PROVIDERS RECEIVE THE REAL HISTORICAL LABEL.</div>
     {error && <div className="error-message">{error}</div>}
-    <TiingoCachePanel onSynced={refresh} />
     <section className="dataset-catalog card">
-      <div className="section-heading-inline"><div><p className="card-title">Persisted catalog</p><h2>Datasets and current immutable snapshots</h2></div><span className="count-badge">{datasets.length}</span></div>
-      <div className="dataset-card-grid">{datasets.map(dataset => <button type="button" key={dataset.id} onClick={() => navigate({ page: 'datasets', datasetId: dataset.id })}><DatasetIdentity dataset={dataset} /></button>)}</div>
-      {!datasets.length && <div className="empty-card-state"><p>No datasets yet</p><span>Preview a source below; invalid previews are never persisted.</span></div>}
+      <div className="section-heading-inline"><div><p className="card-title">Available now</p><h2>Choose a dataset with confidence</h2><p>These snapshots are already local and ready for reproducible research.</p></div><span className="count-badge">{datasets.length}</span></div>
+      <div className="dataset-card-grid">{datasets.map(dataset => <button type="button" key={dataset.id} onClick={() => navigate({ page: 'datasets', datasetId: dataset.id })}><DatasetIdentity dataset={dataset} showHash={false} /></button>)}</div>
+      {!datasets.length && <div className="empty-card-state"><p>No datasets yet</p><span>Add a source below; invalid previews are never persisted.</span></div>}
     </section>
-    <IngestionForm capabilities={capabilities} onPersisted={async dataset => { await refresh(); navigate({ page: 'datasets', datasetId: dataset.id }) }} />
-    <section className="dataset-provider-manifest card"><p className="card-title">Provider capabilities</p><h2>Available adapters</h2><div>{capabilities?.providers.map(provider => <article key={provider.id}><SourceBadge kind={provider.kind} /><strong>{provider.label}</strong><span>{provider.timeframes.join(', ')} · {provider.adjustmentStatuses.join(', ')}</span><span>{provider.configured ? 'Ready' : `Optional · configure ${provider.environmentVariable}`}</span></article>)}</div><details><summary>Versioned capability manifest</summary><pre>{JSON.stringify(capabilities, null, 2)}</pre></details></section>
+    <details
+      className="dataset-advanced-panel"
+      open={showAddData}
+      onToggle={event => setShowAddData(event.currentTarget.open)}
+    >
+      <summary><span>Add or refresh data</span><small>Tiingo cache, CSV import, demo generation, and technical provider evidence</small></summary>
+      <div className="dataset-advanced-content">
+        <div className="dataset-demo-wall">Demo data is synthetic. CSV describes transport, not authenticity. Only positively proven external providers receive the real historical label.</div>
+        <TiingoCachePanel onSynced={refresh} />
+        <IngestionForm capabilities={capabilities} onPersisted={async dataset => { await refresh(); navigate({ page: 'datasets', datasetId: dataset.id }) }} />
+        <section className="dataset-provider-manifest card"><p className="card-title">Technical evidence</p><h2>Available adapters</h2><div>{capabilities?.providers.map(provider => <article key={provider.id}><SourceBadge kind={provider.kind} /><strong>{provider.label}</strong><span>{provider.timeframes.join(', ')} · {provider.adjustmentStatuses.join(', ')}</span><span>{provider.configured ? 'Ready' : `Optional · configure ${provider.environmentVariable}`}</span></article>)}</div><details><summary>Versioned capability manifest</summary><pre>{JSON.stringify(capabilities, null, 2)}</pre></details></section>
+      </div>
+    </details>
   </div>
 }
 
