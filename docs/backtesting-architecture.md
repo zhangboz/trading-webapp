@@ -14,6 +14,7 @@ This is defense by construction for the strategy language, not a general sandbox
 
 - **StrategyVersion**: immutable `(id, version)` record containing exact source, language and language version, canonical AST JSON, source and AST hashes, parameter schema, status, diagnostics, metadata, and timestamps. Re-saving identical bytes is idempotent; different bytes for an existing identity are a conflict.
 - **BacktestRun**: durable state machine `queued -> running -> completed|failed`. It contains settings, normalized parameters, engine identity/version, exact strategy source/language/AST/hash snapshot, execution settings, data snapshot metadata, metrics or structured failure, timestamps, and optional reproduction origin.
+- **PortfolioBacktestRun**: a separate durable `queued -> running -> completed|failed` record for multi-asset research. It snapshots the normalized target-weight schedule, constraints, execution profile, every constituent market-data snapshot ID/hash, their combined manifest hash, portfolio histories, fills, and optional reproduction origin.
 - **MarketBar**: `{ contract, version, symbol, timestamp, timeframe, open, high, low, close, volume, source, provenance }`. Identity is `(symbol, timeframe, timestamp, source)`. Timestamp is an ISO-8601 instant and timeframe is explicit.
 - **MarketDataIngestion**: versioned provider result containing the normalized request and bars, provider identity/version/kind, retrieval time, requested and available ranges, timezone/session assumptions, adjustment status, provider-specific dataset identity, raw payload hash, metadata, and parse issues.
 - **MarketDataset**: mutable catalog pointer with an append-only sequence of immutable revisions. A revision owns normalized bars, quality evidence, provider identity, and a content-addressed snapshot ID/hash. Refresh moves only the current pointer; it never rewrites an older revision.
@@ -106,6 +107,32 @@ A future adapter accepts a run snapshot and ordered normalized bars and returns 
 
 See [the framework research brief](framework-research.md) for LEAN, NautilusTrader, Backtrader, and vectorbt. The local interpreter remains the conformance reference. Fixtures must test signal timing, warmup, sizing, fees, risk exits, final-position treatment, and stable ordering before another engine's output is presented as comparable.
 
+## Multi-asset portfolio adapter
+
+Trading DSL v1 remains intentionally single-asset. Multi-asset research uses a
+separate `scheduled-target-weights` adapter exposed through the Portfolio
+rotation workbench and `/api/portfolio-backtests`.
+
+A strategy producer (including an offline model) supplies an optional initial
+test allocation plus dated decisions shaped as `{ signalDate, reason,
+targetWeights, metadata }`. `CASH` is an explicit target; omitted universe
+symbols target zero. Security and cash weights must sum to one. The adapter
+enforces long-only weights, maximum positions, maximum ticker concentration,
+minimum cash, and an optional per-rebalance turnover cap.
+
+Each constituent is pinned by its own immutable market-data snapshot. The engine
+uses only the exact timestamp intersection across all constituents, schedules a
+decision after that common bar completes, and executes at the next common open.
+It sells before buying, uses whole shares, never borrows cash, applies the same
+cost profiles as the single-asset engine, and reports target-vs-actual weight
+drift caused by whole shares and costs. Reports include per-symbol fills,
+rebalance history, allocations, cash, positions, equity, drawdown, an
+equal-weight buy-and-hold benchmark, and exact reproduction identifiers.
+
+This is an adapter boundary for model output, not an in-process model runtime.
+It makes a prediction schedule testable without granting strategy code network,
+filesystem, or arbitrary-code access.
+
 ## HTTP and CLI boundaries
 
 HTTP handlers parse transport values and wrap versioned responses; application
@@ -126,4 +153,4 @@ and runtime limits remain documented in [Trading DSL v1](strategy-language-v1.md
 
 The v1 `strategy_definitions` table, `POST /api/backtests`, report endpoints, and `npm run backtest` remain. The legacy SMA request is translated to the immutable seeded `sma-crossover` v1 source and follows the same interpreter/engine path; `--snapshot-id` selects the explicit v4 path. Historical v1/v2 run rows remain queryable, including rows that lack an exact dataset ID.
 
-Live brokers, real-money execution, shorts, leverage, options, news, model calls, MCP, live strategy execution, production exchange simulation, liquidity/partial fills, taxes, corporate actions, and arbitrary Python/JavaScript strategies are intentionally deferred. UI or API wording must not imply those capabilities.
+Live brokers, real-money execution, shorts, leverage, options, news, model calls, MCP, live strategy execution, production exchange simulation, liquidity/partial fills, taxes, corporate actions, and arbitrary Python/JavaScript strategies are intentionally deferred. Multi-asset target-weight backtests are supported by the separate portfolio adapter, not Trading DSL v1. UI or API wording must not imply the deferred capabilities.

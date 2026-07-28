@@ -17,6 +17,7 @@ const {
 } = require('./demoMarket');
 const { applyBacktestSchema } = require('./backtestSchema');
 const { createBacktestService, ServiceError } = require('./backtestService');
+const { createPortfolioBacktestService } = require('./portfolioBacktestService');
 const { createExperimentService } = require('./experimentService');
 const { capabilityManifest } = require('./strategyRegistry');
 const { MarketDataProviderRegistry } = require('./marketDataProvider');
@@ -73,6 +74,7 @@ let isRateLimited = false;
 let rateLimitResetTime = null;
 let isSchedulerRunning = false;
 let backtestService = null;
+let portfolioBacktestService = null;
 let experimentService = null;
 let marketDataProviderRegistry = null;
 let marketDatasetService = null;
@@ -577,6 +579,13 @@ async function initDB({
     write: withTransaction,
     loadMarketBars: normalizedMarketBars
   });
+  portfolioBacktestService = createPortfolioBacktestService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    backtestService
+  });
   tiingoCacheService = createTiingoCacheService({
     queryAll,
     queryOne,
@@ -619,6 +628,11 @@ function getBacktestService() {
   return backtestService;
 }
 
+function getPortfolioBacktestService() {
+  if (!portfolioBacktestService) throw new Error('Database has not been initialized');
+  return portfolioBacktestService;
+}
+
 function getExperimentService() {
   if (!experimentService) throw new Error('Database has not been initialized');
   return experimentService;
@@ -645,6 +659,7 @@ function closeDatabase() {
   db.close();
   db = null;
   backtestService = null;
+  portfolioBacktestService = null;
 }
 
 function pendingBuyReservation() {
@@ -1680,6 +1695,77 @@ app.post('/api/market-data-snapshots/:id/verify', (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+app.post('/api/portfolio-backtests', (req, res, next) => {
+  try {
+    const run = getPortfolioBacktestService().runPortfolioBacktest(req.body);
+    res.status(201).json({
+      contract: 'PortfolioBacktestRunResponse',
+      version: 1,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/portfolio-backtests', (req, res, next) => {
+  try {
+    const runs = getPortfolioBacktestService().listRuns(req.query.limit == null ? 20 : Number(req.query.limit));
+    res.json({
+      contract: 'PortfolioBacktestRunListResponse',
+      version: 1,
+      data: { runs }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/portfolio-backtests/:id/report', (req, res, next) => {
+  try {
+    const run = getPortfolioBacktestService().getRun(String(req.params.id));
+    if (!run.report) {
+      throw new ServiceError(
+        409,
+        'PORTFOLIO_BACKTEST_REPORT_NOT_READY',
+        `A report is not available while portfolio run state is ${run.state}`
+      );
+    }
+    res.json({
+      contract: 'PortfolioBacktestReportResponse',
+      version: 1,
+      data: { report: run.report }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/portfolio-backtests/:id/reproduce', (req, res, next) => {
+  try {
+    const run = getPortfolioBacktestService().reproduceRun(String(req.params.id));
+    res.status(201).json({
+      contract: 'PortfolioBacktestRunResponse',
+      version: 1,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/portfolio-backtests/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'PortfolioBacktestRunResponse',
+      version: 1,
+      data: { run: getPortfolioBacktestService().getRun(String(req.params.id)) }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.post('/api/backtests', (req, res, next) => {
   try {
     const run = getBacktestService().runBacktest(req.body);
@@ -1970,6 +2056,7 @@ module.exports = {
   getBacktestService,
   getExperimentService,
   getMarketDatasetService,
+  getPortfolioBacktestService,
   getTiingoCacheService,
   initDB,
   startServer

@@ -7,7 +7,7 @@ portfolio, place simulated market/limit/stop orders, replay historical dates,
 write strategies in a small safe trading language, save immutable strategy
 versions, run deterministic backtests, and reproduce earlier results.
 
-The Strategy Workbench now has four connected areas:
+The Strategy Workbench now has five connected areas:
 
 - **Datasets** previews and validates synthetic demo, user-imported CSV, or
   Tiingo end-of-day history through a guarded durable cache; stores immutable
@@ -20,6 +20,10 @@ The Strategy Workbench now has four connected areas:
 - **Experiments** runs bounded parameter sweeps or chronological walk-forward
   studies with compact progress, paged child evidence, cancellation, scoped
   warnings, reports, comparison, and exact reproduction.
+- **Portfolio rotation** consumes dated model/rule target weights across
+  multiple immutable ticker snapshots, supports explicit cash allocations and
+  portfolio constraints, executes deterministic next-common-open rebalances,
+  and saves allocation/fill/equity histories for exact reproduction.
 
 The browser, HTTP API, and CLI are thin interfaces over the same services and
 versioned JSON contracts.
@@ -61,8 +65,10 @@ snapshots only. The test suite mocks all Tiingo network access.
 
 - Orders, fills, fees, slippage, and portfolio accounting are research
   simulations; no order reaches a broker.
-- The strategy engine is long-only, whole-share, and next-bar-open. It does not
-  model liquidity, partial fills, latency, taxes, or a full exchange order book.
+- Both reference engines are long-only, whole-share, and next-bar-open. The
+  portfolio adapter aligns exact common timestamps and sells before buying. They
+  do not model liquidity, partial fills, latency, taxes, or a full exchange
+  order book.
 - The built-in demo feed is synthetic. Tiingo is daily-only in this milestone;
   minute-ready data comes from CSV.
 - The US-equity calendar covers regular core sessions and pinned known
@@ -71,6 +77,9 @@ snapshots only. The test suite mocks all Tiingo network access.
   provider handled every corporate action correctly.
 - Experiment evidence does not remove selection bias or make a future-return
   claim. This app is not investment advice.
+- Portfolio rotation can reduce concentration or hold cash, but cannot
+  guarantee positive returns. The adapter tests supplied decisions; it does not
+  make predictions or call an external model.
 
 ## Recommended next milestones
 

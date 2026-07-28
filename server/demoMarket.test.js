@@ -48,7 +48,7 @@ test('demo candles are exactly deterministic for the same dates and seed version
 
 test('every generated candle has valid finite OHLCV values', () => {
   const rows = generateDemoCandles(RANGE);
-  assert.ok(rows.length > 3_700, 'expected roughly three years of actual exchange sessions for five symbols');
+  assert.ok(rows.length > 4_400, 'expected roughly three years of actual exchange sessions for six symbols');
 
   for (const row of rows) {
     const values = [row.open, row.high, row.low, row.close, row.volume];

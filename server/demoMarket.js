@@ -1,4 +1,4 @@
-const DEMO_DATA_VERSION = 2;
+const DEMO_DATA_VERSION = 3;
 const { sessionForDate } = require('./marketSessionCalendar');
 
 // Fixed salts give each symbol an independent, reproducible stream and keep the
@@ -43,6 +43,16 @@ const DEMO_STOCKS = [
     volatility: 0.031,
     baseVolume: 96_000_000,
     seedSalt: 518
+  },
+  {
+    symbol: 'MU',
+    name: 'Micron Technology, Inc.',
+    exchange: 'NASDAQ',
+    initialPrice: 58,
+    drift: 0.00048,
+    volatility: 0.023,
+    baseVolume: 19_000_000,
+    seedSalt: 641
   },
   {
     symbol: 'SPY',

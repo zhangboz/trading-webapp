@@ -199,6 +199,29 @@ export async function reproduceBacktest(runId) {
   return response.data.run
 }
 
+export async function runPortfolioBacktest(input) {
+  const response = await request('/portfolio-backtests', {
+    method: 'POST',
+    body: JSON.stringify(input)
+  })
+  return response.data.run
+}
+
+export async function listPortfolioBacktests(limit = 20) {
+  const response = await request(`/portfolio-backtests?limit=${encodeURIComponent(limit)}`)
+  return response.data.runs
+}
+
+export async function getPortfolioBacktest(runId) {
+  const response = await request(`/portfolio-backtests/${encodeURIComponent(runId)}`)
+  return response.data.run
+}
+
+export async function reproducePortfolioBacktest(runId) {
+  const response = await request(`/portfolio-backtests/${encodeURIComponent(runId)}/reproduce`, { method: 'POST' })
+  return response.data.run
+}
+
 export async function previewExperiment(input) {
   const response = await request('/experiments/preview', { method: 'POST', body: JSON.stringify(input) })
   return response.data

@@ -2,6 +2,7 @@ import StrategyEditor from './StrategyEditor'
 import BacktestRuns from './BacktestRuns'
 import ExperimentLab from './ExperimentLab'
 import DatasetWorkbench from './DatasetWorkbench'
+import PortfolioStrategyLab from './PortfolioStrategyLab'
 
 function StrategyWorkbench({ route, navigate }) {
   return (
@@ -44,6 +45,14 @@ function StrategyWorkbench({ route, navigate }) {
           >
             Experiments
           </button>
+          <button
+            type="button"
+            className={route.page === 'portfolio-strategies' ? 'active' : ''}
+            aria-current={route.page === 'portfolio-strategies' ? 'page' : undefined}
+            onClick={() => navigate({ page: 'portfolio-strategies' })}
+          >
+            Portfolio rotation
+          </button>
         </nav>
       </div>
 
@@ -53,8 +62,10 @@ function StrategyWorkbench({ route, navigate }) {
         <StrategyEditor navigate={navigate} />
       ) : route.page === 'runs' ? (
         <BacktestRuns runId={route.runId} navigate={navigate} />
-      ) : (
+      ) : route.page === 'experiments' ? (
         <ExperimentLab experimentId={route.experimentId} navigate={navigate} />
+      ) : (
+        <PortfolioStrategyLab runId={route.portfolioRunId} navigate={navigate} />
       )}
     </main>
   )

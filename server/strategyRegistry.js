@@ -66,8 +66,13 @@ function capabilityManifest() {
       positions: 'whole-share-long-only-single-asset',
       actions: ['enter-long', 'exit-long']
     },
+    adjacentPortfolioResearch: {
+      api: '/api/portfolio-backtests',
+      strategyTypes: ['scheduled-target-weights'],
+      note: 'Multi-asset allocation is implemented by a separate portfolio adapter, not inside Trading DSL v1.'
+    },
     exampleStrategyIds: EXAMPLES.map(example => example.id),
-    unsupported: ['arbitrary-code', 'future-bar-access', 'shorts', 'leverage', 'options', 'multi-asset-portfolios', 'live-orders', 'network-io', 'filesystem-io', 'randomness']
+    unsupported: ['arbitrary-code', 'future-bar-access', 'shorts', 'leverage', 'options', 'multi-asset-portfolios-in-trading-dsl-v1', 'live-orders', 'network-io', 'filesystem-io', 'randomness']
   };
 }
 

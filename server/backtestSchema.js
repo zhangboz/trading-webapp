@@ -186,6 +186,33 @@ function applyBacktestSchema(db) {
       FOREIGN KEY (experiment_id) REFERENCES experiments(id)
     );
 
+    CREATE TABLE IF NOT EXISTS portfolio_backtest_runs (
+      id TEXT PRIMARY KEY,
+      record_version INTEGER NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('queued', 'running', 'completed', 'failed')),
+      name TEXT NOT NULL,
+      strategy_type TEXT NOT NULL,
+      strategy_hash TEXT NOT NULL,
+      engine_id TEXT NOT NULL,
+      engine_version INTEGER NOT NULL,
+      timeframe TEXT NOT NULL,
+      starting_cash REAL NOT NULL,
+      risk_free_rate REAL NOT NULL,
+      request_json TEXT NOT NULL,
+      snapshot_manifest_json TEXT NOT NULL,
+      snapshot_manifest_hash TEXT NOT NULL,
+      execution_settings_json TEXT NOT NULL,
+      metrics_json TEXT,
+      report_json TEXT,
+      failure_code TEXT,
+      failure_details TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      reproduced_from_run_id TEXT
+    );
+
     CREATE TABLE IF NOT EXISTS market_data_ingestion_previews (
       id TEXT PRIMARY KEY,
       contract_version INTEGER NOT NULL,
@@ -290,6 +317,10 @@ function applyBacktestSchema(db) {
       ON experiments(state, created_at ASC);
     CREATE INDEX IF NOT EXISTS idx_experiment_evaluations_parent
       ON experiment_evaluations(experiment_id, sequence);
+    CREATE INDEX IF NOT EXISTS idx_portfolio_backtest_runs_recent
+      ON portfolio_backtest_runs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_portfolio_backtest_runs_state
+      ON portfolio_backtest_runs(state, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_market_datasets_recent
       ON market_datasets(updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_market_datasets_identity

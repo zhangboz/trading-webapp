@@ -191,6 +191,59 @@ The report endpoint returns structured JSON plus human-readable Markdown. See
 [the current project status](docs/project-status.md), and
 [the external-framework research brief](docs/framework-research.md).
 
+## Multi-asset portfolio rotation
+
+Open **Strategy workbench > Portfolio rotation** to test a model or rule system
+that emits dated target allocations. This is separate from the single-asset
+Trading DSL. A target can reduce one ticker to zero, add another ticker, or
+allocate any remaining weight to `CASH`.
+
+Each ticker is snapshotted independently before a run. Decisions are evaluated
+against completed bars shared by the full universe and fill at the next common
+bar open. The engine sells before buying, uses whole shares, applies the selected
+fee/slippage profile, and enforces configurable maximum positions, maximum
+ticker weight, minimum cash, and optional turnover per rebalance. Saved reports
+contain allocation history, per-symbol fills, cash/equity/drawdown, target-vs-
+actual weight drift, an equal-weight benchmark, and exact reproduction hashes.
+
+The browser includes an executable AAPL/NVDA/TSLA/MSFT/MU example. The same run
+can be launched through the API:
+
+```powershell
+$body = @{
+  name = 'Model sector rotation'
+  symbols = @('AAPL', 'NVDA', 'TSLA', 'MSFT', 'MU')
+  startDate = '2025-06-02'
+  endDate = '2025-07-10'
+  startingCash = 10000
+  strategy = @{
+    type = 'scheduled-target-weights'
+    initialWeights = @{ AAPL = .25; NVDA = .25; TSLA = .25; MSFT = .25 }
+    decisions = @(
+      @{
+        signalDate = '2025-06-20'
+        reason = 'Reduce software exposure'
+        targetWeights = @{ AAPL = .25; NVDA = .25; TSLA = .25; MU = .25 }
+      },
+      @{
+        signalDate = '2025-06-30'
+        reason = 'Hold dry powder'
+        targetWeights = @{ AAPL = .25; TSLA = .25; CASH = .50 }
+      }
+    )
+  }
+  constraints = @{ maxPositions = 5; maxPositionWeight = .50; minCashWeight = 0 }
+} | ConvertTo-Json -Depth 8
+
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3002/api/portfolio-backtests -ContentType application/json -Body $body
+Invoke-RestMethod http://127.0.0.1:3002/api/portfolio-backtests/$($run.data.run.id)/report
+Invoke-RestMethod -Method Post http://127.0.0.1:3002/api/portfolio-backtests/$($run.data.run.id)/reproduce
+```
+
+No allocation strategy can guarantee a positive return. The adapter measures
+historical results under stated assumptions; it does not call a model, place
+live orders, model taxes, or eliminate selection/overfitting risk.
+
 ## Experiments
 
 The **Experiments** tab runs bounded parameter sweeps or chronological
