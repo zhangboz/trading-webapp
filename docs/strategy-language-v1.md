@@ -130,9 +130,9 @@ npm run strategy -- list
 npm run strategy -- show --strategy my-strategy --version 1
 npm run dataset -- list
 npm run strategy -- run --strategy my-strategy --version 1 --snapshot-id SNAPSHOT_ID --starting-cash 10000 --parameters '{"lookback":20}'
-npm run strategy -- report --run RUN_ID --format markdown
-npm run strategy -- report --run RUN_ID --format json
-npm run strategy -- reproduce --run RUN_ID
+npm run strategy -- report --run-id RUN_ID --format markdown
+npm run strategy -- report --run-id RUN_ID --format json
+npm run strategy -- reproduce --run-id RUN_ID
 ```
 
 Commands emit one structured JSON object on success except Markdown report output. They use the same compiler, persistence service, normalized market-data path, interpreter, and report generation as HTTP and the browser.
