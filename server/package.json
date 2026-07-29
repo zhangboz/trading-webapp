@@ -1,12 +1,16 @@
 {
   "name": "trading-webapp-server",
   "version": "1.0.0",
-  "description": "Backend for Paper Trading Webapp",
+  "description": "Backend for Trading Lab",
   "main": "index.js",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "node index.js",
     "dev": "node index.js",
     "test": "node --test",
+    "lab": "node lab-cli.js",
     "backtest": "node backtest-cli.js",
     "strategy": "node strategy-cli.js",
     "experiment": "node experiment-cli.js",

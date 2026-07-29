@@ -202,7 +202,15 @@ function uniqueProvenance(bars) {
   };
 }
 
-function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBars, now = () => new Date() }) {
+function createBacktestService({
+  queryAll,
+  queryOne,
+  runSQL,
+  write,
+  loadMarketBars,
+  now = () => new Date(),
+  seedExamples = true
+}) {
   const engine = new ReferenceBacktestEngine();
 
   function publicDataSnapshot(snapshot, { includeBars = false } = {}) {
@@ -776,7 +784,7 @@ function createBacktestService({ queryAll, queryOne, runSQL, write, loadMarketBa
     });
   }
 
-  ensureExamples();
+  if (seedExamples) ensureExamples();
 
   return {
     createStrategyVersion,

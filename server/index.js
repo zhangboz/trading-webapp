@@ -79,6 +79,7 @@ let experimentService = null;
 let marketDataProviderRegistry = null;
 let marketDatasetService = null;
 let tiingoCacheService = null;
+let databaseReadOnly = false;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -138,8 +139,19 @@ app.use(cors({
 app.use(express.json({ limit: '6mb' }));
 
 function saveDB() {
+  if (databaseReadOnly) return;
   const data = db.export();
   fs.writeFileSync(dbPath, Buffer.from(data));
+}
+
+function assertDatabaseWritable() {
+  if (databaseReadOnly) {
+    throw new ServiceError(
+      409,
+      'DATABASE_READ_ONLY',
+      'Database mutations are unavailable because the database was initialized in read-only mode'
+    );
+  }
 }
 
 function queryAll(sql, params = []) {
@@ -159,6 +171,7 @@ function queryOne(sql, params = []) {
 }
 
 function runSQL(sql, params = []) {
+  assertDatabaseWritable();
   db.run(sql, params);
   return { changes: db.getRowsModified() };
 }
@@ -168,6 +181,7 @@ function lastInsertId() {
 }
 
 function withTransaction(work) {
+  assertDatabaseWritable();
   let transactionStarted = false;
   try {
     db.run('BEGIN IMMEDIATE TRANSACTION');
@@ -465,11 +479,14 @@ function refreshDemoPriceDataIfNeeded({ silent = false } = {}) {
 
 async function initDB({
   silent = false,
+  readOnly = false,
+  backgroundWork = true,
   tiingoFetchImpl = fetch,
   tiingoApiKey = () => TIINGO_API_KEY,
   tiingoNow = () => new Date()
 } = {}) {
-  if (!fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+  databaseReadOnly = readOnly === true;
+  if (!databaseReadOnly && !fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
   const SQL = await initSqlJs();
   db = fs.existsSync(dbPath)
     ? new SQL.Database(fs.readFileSync(dbPath))
@@ -566,18 +583,21 @@ async function initDB({
   db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_date ON price_cache(date)');
   db.run('CREATE INDEX IF NOT EXISTS idx_orders_pending ON orders(status, symbol)');
 
-  if (!queryOne('SELECT id FROM portfolios WHERE id = 1')) {
-    db.run('INSERT INTO portfolios (id, user_id, cash_balance) VALUES (1, 1, 10000)');
+  if (!databaseReadOnly) {
+    if (!queryOne('SELECT id FROM portfolios WHERE id = 1')) {
+      db.run('INSERT INTO portfolios (id, user_id, cash_balance) VALUES (1, 1, 10000)');
+    }
+    refreshDemoPriceDataIfNeeded({ silent });
+    saveDB();
   }
 
-  refreshDemoPriceDataIfNeeded({ silent });
-  saveDB();
   backtestService = createBacktestService({
     queryAll,
     queryOne,
     runSQL,
     write: withTransaction,
-    loadMarketBars: normalizedMarketBars
+    loadMarketBars: normalizedMarketBars,
+    seedExamples: !databaseReadOnly
   });
   portfolioBacktestService = createPortfolioBacktestService({
     queryAll,
@@ -609,16 +629,20 @@ async function initDB({
     providerRegistry: marketDataProviderRegistry,
     backtestService
   });
-  const demoRange = queryOne("SELECT MIN(substr(timestamp, 1, 10)) AS start_date, MAX(substr(timestamp, 1, 10)) AS end_date FROM price_cache WHERE source = 'DEMO' AND symbol = 'AAPL'");
-  if (demoRange?.start_date && demoRange?.end_date) {
-    await marketDatasetService.ensureDefaultDemoDataset({ startDate: demoRange.start_date, endDate: demoRange.end_date });
+  if (!databaseReadOnly) {
+    const demoRange = queryOne("SELECT MIN(substr(timestamp, 1, 10)) AS start_date, MAX(substr(timestamp, 1, 10)) AS end_date FROM price_cache WHERE source = 'DEMO' AND symbol = 'AAPL'");
+    if (demoRange?.start_date && demoRange?.end_date) {
+      await marketDatasetService.ensureDefaultDemoDataset({ startDate: demoRange.start_date, endDate: demoRange.end_date });
+    }
   }
   experimentService = createExperimentService({
     queryAll,
     queryOne,
     runSQL,
     write: withTransaction,
-    backtestService
+    backtestService,
+    autoStart: !databaseReadOnly && backgroundWork,
+    recoverOnStart: !databaseReadOnly && backgroundWork
   });
   if (!silent) console.log(`Database initialized: ${dbPath}`);
 }
@@ -655,11 +679,12 @@ function closeDatabase() {
   marketDatasetService = null;
   marketDataProviderRegistry = null;
   tiingoCacheService = null;
-  saveDB();
+  if (!databaseReadOnly) saveDB();
   db.close();
   db = null;
   backtestService = null;
   portfolioBacktestService = null;
+  databaseReadOnly = false;
 }
 
 function pendingBuyReservation() {

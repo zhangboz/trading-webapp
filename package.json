@@ -1,8 +1,11 @@
 {
   "name": "trading-webapp",
   "version": "1.0.0",
-  "description": "Paper Trading + Backtesting Webapp",
+  "description": "Trading Lab research and paper-trading workbench",
   "private": true,
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "postinstall": "npm --prefix client install && npm --prefix server install",
     "dev": "concurrently --kill-others-on-fail \"npm run server\" \"npm run client\"",
@@ -10,6 +13,7 @@
     "client": "npm --prefix client run dev",
     "build": "npm --prefix client run build",
     "test": "npm --prefix server test",
+    "lab": "node server/lab-cli.js",
     "backtest": "node server/backtest-cli.js",
     "strategy": "node server/strategy-cli.js",
     "experiment": "node server/experiment-cli.js",

@@ -150,7 +150,8 @@ function createExperimentService({
   backtestService,
   now = () => new Date(),
   workerScript = path.join(__dirname, 'experimentWorkerThread.js'),
-  autoStart = true
+  autoStart = true,
+  recoverOnStart = true
 }) {
   let active = null;
   let scheduled = false;
@@ -600,7 +601,7 @@ function createExperimentService({
     }
   }
 
-  recoverInterruptedWork();
+  if (recoverOnStart) recoverInterruptedWork();
   schedule();
 
   return {
