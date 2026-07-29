@@ -67,3 +67,54 @@ test('backtest migration preserves legacy daily cache rows and is repeatable', a
   assert.equal(database.exec("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'experiment_evaluations'")[0].values[0][0], 1);
   database.close();
 });
+
+test('experiment lease columns are added before their compatibility index', async () => {
+  const SQL = await initSqlJs();
+  const database = new SQL.Database();
+  database.run(`
+    CREATE TABLE price_cache (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      date TEXT NOT NULL,
+      open REAL,
+      high REAL,
+      low REAL,
+      close REAL,
+      volume REAL,
+      source TEXT DEFAULT 'tiingo',
+      UNIQUE(symbol, date, source)
+    );
+    CREATE TABLE experiments (
+      id TEXT PRIMARY KEY,
+      record_version INTEGER NOT NULL,
+      spec_id TEXT NOT NULL,
+      spec_hash TEXT NOT NULL,
+      state TEXT NOT NULL,
+      completed_evaluations INTEGER NOT NULL DEFAULT 0,
+      total_evaluations INTEGER NOT NULL,
+      progress_percentage REAL NOT NULL DEFAULT 0,
+      current_work_json TEXT,
+      request_json TEXT NOT NULL,
+      result_json TEXT,
+      report_json TEXT,
+      failure_code TEXT,
+      failure_message TEXT,
+      failure_details_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      cancel_requested_at TEXT,
+      recovery_count INTEGER NOT NULL DEFAULT 0,
+      reproduced_from_experiment_id TEXT
+    );
+  `);
+
+  applyBacktestSchema(database);
+  assert.equal(tableColumns(database, 'experiments').has('lease_expires_at'), true);
+  assert.equal(
+    database.exec("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_experiments_lease'")[0].values[0][0],
+    1
+  );
+  database.close();
+});

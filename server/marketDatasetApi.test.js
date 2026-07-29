@@ -29,7 +29,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
-  closeDatabase?.();
+  await closeDatabase?.();
   fs.rmSync(temporaryDirectory, { recursive: true, force: true });
 });
 
@@ -123,7 +123,7 @@ test('invalid CSV is previewed with useful diagnostics and cannot be persisted',
   assert.equal(persistence.payload.error.code, 'DATASET_PREVIEW_NOT_FOUND');
 });
 
-test('refresh creates a new revision and old snapshot verification reports mutation evidence', async () => {
+test('refresh creates a new revision and verifies an old snapshot against its associated revision', async () => {
   const preview = await post('/api/datasets/preview', csvInput(dailyCsvFixture({ symbol: 'MUTATE' }), { symbol: 'MUTATE' }));
   const imported = await post('/api/datasets/import', { previewId: preview.payload.data.preview.id, name: 'Mutation fixture' });
   const dataset = imported.payload.data.dataset;
@@ -136,6 +136,8 @@ test('refresh creates a new revision and old snapshot verification reports mutat
   const refreshed = await post(`/api/datasets/${dataset.id}/refresh`, { previewId: refreshPreview.payload.data.preview.id });
   assert.equal(refreshed.payload.data.dataset.revisionCount, 2);
   const verification = await post(`/api/datasets/${dataset.id}/snapshots/${oldSnapshot.id}/verify`, {});
-  assert.equal(verification.payload.data.verification.matches, false);
-  assert.ok(verification.payload.data.verification.counts.changed > 0);
+  assert.equal(verification.payload.data.verification.matches, true);
+  assert.equal(verification.payload.data.verification.counts.changed, 0);
+  assert.equal(verification.payload.data.verification.comparedWithAssociatedRevision, true);
+  assert.equal(verification.payload.data.verification.isCurrentRevision, false);
 });

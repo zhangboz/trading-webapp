@@ -19,7 +19,7 @@ function marketBars(count = 70) {
   });
 }
 
-async function harness({ count = 70, autoStart = true } = {}) {
+async function harness({ count = 70, autoStart = true, experimentOptions = {} } = {}) {
   const SQL = await initSqlJs();
   const database = new SQL.Database();
   database.run(`CREATE TABLE price_cache (
@@ -62,7 +62,7 @@ async function harness({ count = 70, autoStart = true } = {}) {
     endDate: bars.at(-1).timestamp.slice(0, 10), startingCash: 10000
   }).id;
   const experimentService = createExperimentService({
-    queryAll, queryOne, runSQL, write, backtestService, autoStart
+    queryAll, queryOne, runSQL, write, backtestService, autoStart, ...experimentOptions
   });
   return { database, queryAll, queryOne, runSQL, write, bars, backtestService, experimentService, queries, marketDataSnapshotId };
 }
@@ -93,6 +93,12 @@ test('durable worker completes an experiment with progress, child evaluations, r
     assert.equal(completed.progress.percentage, 100);
     assert.equal(completed.progress.completedEvaluations, 5);
     assert.equal(completed.result.leaderboard.length, 4);
+    assert.equal(completed.summary.contract, 'TradingLabExperimentSummary');
+    assert.deepEqual(completed.summary.selectedParameters, completed.result.selected.parameters);
+    assert.equal(completed.summary.metrics.totalReturn, completed.result.selected.metrics.totalReturn);
+    const status = h.experimentService.getExperimentStatus(created.id);
+    assert.equal(status.summary.benchmarkVerdict, completed.summary.benchmarkVerdict);
+    assert.equal(h.experimentService.listExperiments().find(item => item.id === created.id).summary.warningCount, completed.summary.warningCount);
     const page = h.experimentService.listEvaluationSummaries(created.id, { page: 1, limit: 3 });
     assert.equal(page.items.length, 3);
     assert.equal(page.total, 5);
@@ -100,6 +106,13 @@ test('durable worker completes an experiment with progress, child evaluations, r
     assert.equal(page.items.every(item => item.data.parentSnapshotHash === completed.spec.marketData.hash), true);
     const evaluation = h.experimentService.getEvaluation(created.id, 'eval_00001');
     assert.equal(evaluation.sequence, 1);
+    assert.equal(evaluation.evidenceRetention, 'compact');
+    assert.equal(evaluation.histories, undefined);
+    const stressEvaluation = h.queryOne(
+      "SELECT result_json FROM experiment_evaluations WHERE experiment_id = ? AND role = 'selected-stress'",
+      [created.id]
+    );
+    assert.ok(JSON.parse(stressEvaluation.result_json).histories);
     const report = h.experimentService.getExperimentReport(created.id);
     assert.equal(report.evaluationCount, 5);
     assert.match(report.markdown, /Dataset hash/);
@@ -115,6 +128,123 @@ test('durable worker completes an experiment with progress, child evaluations, r
     assert.equal(comparison.experiments[1].differencesFromBaseline.totalReturn, 0);
   } finally {
     await h.experimentService.stop();
+    h.database.close();
+  }
+});
+
+test('durable service previews, runs, summarizes, and reports a named-universe panel experiment', async () => {
+  const h = await harness({ count: 1512, autoStart: false });
+  let panelService;
+  try {
+    await h.experimentService.stop();
+    const categories = [
+      'us-equity',
+      'international-equity',
+      'government-inflation-bonds',
+      'core-credit-bonds',
+      'real-assets'
+    ];
+    const members = [];
+    for (let index = 0; index < 15; index += 1) {
+      const symbol = `P${String(index + 1).padStart(2, '0')}`;
+      const bars = h.bars.map((bar, barIndex) => ({
+        ...bar,
+        symbol,
+        close: bar.close * (1 + index * 0.002),
+        open: bar.open * (1 + index * 0.002),
+        high: bar.high * (1 + index * 0.002),
+        low: bar.low * (1 + index * 0.002),
+        volume: bar.volume + barIndex + index
+      }));
+      const snapshot = h.backtestService.persistMarketDataSnapshot(bars, {
+        symbol,
+        timeframe: '1d'
+      });
+      members.push({
+        ordinal: index,
+        symbol,
+        name: symbol,
+        category: categories[Math.floor(index / 3)],
+        role: 'member',
+        datasetId: `ds_${symbol}`,
+        revisionId: `rev_${symbol}`,
+        snapshotId: snapshot.id,
+        snapshotHash: snapshot.hash,
+        timeframe: '1d',
+        provider: { id: 'fixture', kind: 'real-provider' },
+        adjustmentStatus: 'provider-adjusted'
+      });
+    }
+    const universe = {
+      contract: 'UniverseSnapshot',
+      version: 1,
+      id: 'usnap_panel_fixture',
+      hash: 'f'.repeat(64),
+      definition: {
+        id: 'panel-fixture-v1',
+        hash: 'e'.repeat(64),
+        name: 'Panel fixture'
+      },
+      provider: { id: 'fixture', kind: 'real-provider', adjustmentStatus: 'provider-adjusted' },
+      timeframe: '1d',
+      requestedRange: {
+        startDate: h.bars[0].timestamp.slice(0, 10),
+        endDate: h.bars.at(-1).timestamp.slice(0, 10)
+      },
+      members,
+      supportSeries: []
+    };
+    const universeService = {
+      getSnapshot: id => {
+        assert.equal(id, universe.id);
+        return universe;
+      },
+      verifySnapshot: () => ({ matches: true })
+    };
+    panelService = createExperimentService({
+      queryAll: h.queryAll,
+      queryOne: h.queryOne,
+      runSQL: h.runSQL,
+      write: h.write,
+      backtestService: h.backtestService,
+      universeService,
+      autoStart: true
+    });
+    const input = {
+      type: 'panel-walk-forward',
+      strategyId: 'sma-crossover',
+      strategyVersion: 1,
+      universeSnapshotId: universe.id,
+      hypothesis: 'One setting should generalize across the five represented asset categories.',
+      decisionRule: 'Proceed only with positive locked category-balanced excess and broad benchmark wins.',
+      searchSpace: { fastPeriod: [10], slowPeriod: [30] },
+      executionProfiles: { selection: 'baseline', stress: 'baseline' }
+    };
+    const preview = panelService.previewExperiment(input);
+    assert.equal(preview.spec.contract, 'PanelWalkForwardSpec');
+    assert.equal(preview.workload.memberCount, 15);
+    assert.equal(preview.workload.foldCount, 1);
+    const created = panelService.createExperiment({ ...input, expectedSpecHash: preview.spec.hash });
+    const completed = await panelService.waitForExperiment(created.id, {
+      timeoutMs: 30_000,
+      intervalMs: 10
+    });
+    assert.equal(completed.state, 'completed');
+    assert.equal(completed.summary.contract, 'TradingLabPanelExperimentSummary');
+    assert.equal(completed.summary.panel.memberCount, 15);
+    assert.equal(completed.result.evaluationCount, 45);
+    const page = panelService.listEvaluationSummaries(completed.id, { limit: 5 });
+    assert.equal(page.items.length, 5);
+    assert.equal(page.items.every(item => item.symbol && item.category), true);
+    const report = panelService.getExperimentReport(completed.id);
+    assert.equal(report.contract, 'PanelExperimentReport');
+    assert.match(report.markdown, /not portfolio returns/i);
+    assert.match(report.html, /<!doctype html>/i);
+    const comparison = panelService.compareExperiments([completed.id, completed.id]);
+    assert.equal(comparison.experiments[0].dataHash, completed.spec.universe.hash);
+    assert.equal(comparison.experiments[1].differencesFromBaseline.categoryBalancedMedianExcessReturn, 0);
+  } finally {
+    await panelService?.stop();
     h.database.close();
   }
 });
@@ -153,6 +283,53 @@ test('queued and actively running experiments can be cancelled durably between e
   } finally {
     await runningHarness.experimentService.stop();
     runningHarness.database.close();
+  }
+});
+
+test('a second service instance can durably cancel work owned by another worker lease', async () => {
+  const h = await harness({
+    count: 500,
+    experimentOptions: {
+      workerId: 'primary-worker',
+      leaseDurationMs: 500,
+      heartbeatIntervalMs: 10
+    }
+  });
+  let controller;
+  try {
+    const values = Array.from({ length: 10 }, (_, index) => index + 2);
+    const slow = Array.from({ length: 10 }, (_, index) => index + 30);
+    const created = h.experimentService.createExperiment(sweepInput(h.marketDataSnapshotId, {
+      searchSpace: { fastPeriod: values, slowPeriod: slow }
+    }));
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (h.experimentService.getExperimentStatus(created.id).state === 'running') break;
+      await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    controller = createExperimentService({
+      queryAll: h.queryAll,
+      queryOne: h.queryOne,
+      runSQL: h.runSQL,
+      write: h.write,
+      backtestService: h.backtestService,
+      autoStart: false,
+      workerId: 'controller-worker',
+      leaseDurationMs: 500,
+      heartbeatIntervalMs: 10
+    });
+    const requested = controller.cancelExperiment(created.id);
+    assert.equal(requested.state, 'cancelling');
+    const cancelled = await h.experimentService.waitForExperiment(created.id, {
+      timeoutMs: 5_000,
+      intervalMs: 5
+    });
+    assert.equal(cancelled.state, 'cancelled');
+    assert.ok(cancelled.timestamps.cancelRequestedAt);
+    assert.equal(cancelled.lease, null);
+  } finally {
+    await controller?.stop();
+    await h.experimentService.stop();
+    h.database.close();
   }
 });
 

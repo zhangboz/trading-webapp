@@ -25,6 +25,8 @@ function appHash(page, id = null, context = {}) {
     ['version', context.strategyVersion],
     ['dataset', context.datasetId],
     ['snapshot', context.snapshotId],
+    ['universe', context.universeId],
+    ['universeSnapshot', context.universeSnapshotId],
     ['fromRun', context.fromRun],
     ['experiment', context.experimentId],
     ['step', context.workflowStep]
@@ -1013,6 +1015,74 @@ function experimentSpecFrom(values, services) {
     return readJsonObject(values['spec-file'], '--spec-file');
   }
   const strategy = resolveStrategySelection(values, services.backtests);
+  const panelRequested = values.type === 'panel-walk-forward'
+    || values['universe-id']
+    || values['universe-snapshot-id'];
+  if (panelRequested) {
+    if (!services.universes) {
+      throw cliError('Research universe service is unavailable', 'UNIVERSE_SERVICE_UNAVAILABLE');
+    }
+    const snapshot = values['universe-snapshot-id']
+      ? services.universes.getSnapshot(values['universe-snapshot-id'])
+      : services.universes.listSnapshots({
+        definitionId: values['universe-id'],
+        limit: 1
+      })[0];
+    if (!snapshot) {
+      throw cliError(
+        `Universe ${values['universe-id'] || ''} does not have a complete immutable snapshot`,
+        'UNIVERSE_SNAPSHOT_REQUIRED',
+        { universeId: values['universe-id'] || null },
+        2
+      );
+    }
+    if (values['universe-id'] && snapshot.definition.id !== values['universe-id']) {
+      throw cliError(
+        'The selected universe snapshot belongs to a different definition',
+        'UNIVERSE_SNAPSHOT_MISMATCH',
+        {
+          requestedUniverseId: values['universe-id'],
+          snapshotUniverseId: snapshot.definition.id,
+          snapshotId: snapshot.id
+        },
+        2
+      );
+    }
+    const hypothesis = String(values.hypothesis || '').trim();
+    const decisionRule = String(values['decision-rule'] || '').trim();
+    if (!hypothesis || !decisionRule) {
+      throw cliError(
+        'Panel experiments require --hypothesis and --decision-rule before any work is queued',
+        'PANEL_RESEARCH_PROTOCOL_REQUIRED',
+        { requiredOptions: ['--hypothesis', '--decision-rule'] }
+      );
+    }
+    return {
+      type: 'panel-walk-forward',
+      strategyId: strategy.strategy.id,
+      strategyVersion: strategy.strategy.version,
+      universeSnapshotId: snapshot.id,
+      hypothesis,
+      decisionRule,
+      ...(values['cash-proxy'] === 'BIL'
+        ? { cashProxy: { mode: 'risk-context-only', symbol: 'BIL' } }
+        : {}),
+      startingCash: values['starting-cash'] ?? 10000,
+      searchSpace: gridFrom(values, strategy.strategy),
+      objective: 'excess-return',
+      executionProfiles: {
+        selection: values['selection-profile'] || 'baseline',
+        stress: values['stress-profile'] || 'conservative'
+      },
+      validation: {
+        mode: values['walk-mode'] || 'rolling',
+        trainingBars: values['training-bars'] ?? 756,
+        validationBars: values['validation-bars'] ?? 252,
+        stepBars: values['step-bars'] ?? 252,
+        lockedTestBars: values['locked-test-bars'] ?? 504
+      }
+    };
+  }
   const dataset = resolveDatasetSelection(values, {
     datasets: services.datasets,
     backtests: services.backtests
@@ -1046,7 +1116,13 @@ function compactExperiment(experiment) {
   const spec = experiment.spec || null;
   const metrics = experiment.result?.outOfSample?.metrics
     || experiment.result?.selected?.metrics
+    || experiment.summary?.metrics
     || null;
+  const panel = experiment.result?.lockedTest?.panel
+    || experiment.result?.outOfSample?.panel
+    || experiment.summary?.panel
+    || null;
+  const isPanel = spec?.type === 'panel-walk-forward';
   return {
     contract: 'TradingLabExperimentSummary',
     version: 1,
@@ -1067,16 +1143,44 @@ function compactExperiment(experiment) {
       snapshotHash: spec.marketData.hash,
       provenance: sourceClassification(spec.marketData.dataset?.providerKind)
     } : null,
+    universe: spec?.universe ? {
+      id: spec.universe.definitionId || spec.universe.id,
+      name: spec.universe.label || null,
+      snapshotId: spec.universe.snapshotId || null,
+      snapshotHash: spec.universe.hash,
+      memberCount: spec.universe.members?.length || null,
+      categoryCount: spec.universe.categories?.length || null,
+      provenance: sourceClassification(spec.universe.provider?.kind || 'real-provider')
+    } : null,
     candidateCount: spec?.workload?.candidateCount ?? null,
     totalEvaluations: spec?.workload?.totalEvaluations ?? experiment.progress?.totalEvaluations ?? null,
     progress: experiment.progress,
     metrics,
-    conclusion: benchmarkConclusion(metrics),
-    warnings: warningSummary(experiment.result?.warnings || []),
+    panel,
+    conclusion: isPanel
+      ? {
+        verdict: panel == null || !Number.isFinite(panel.categoryBalancedMedianExcessReturn)
+          ? 'unavailable'
+          : panel.categoryBalancedMedianExcessReturn > 0
+            ? 'positive-panel-evidence'
+            : panel.categoryBalancedMedianExcessReturn < 0
+              ? 'negative-panel-evidence'
+              : 'matched-panel-benchmark',
+        categoryBalancedMedianExcessReturn: panel?.categoryBalancedMedianExcessReturn ?? null,
+        benchmarkWinShare: panel?.benchmarkWinShare ?? null,
+        boundary: 'Cross-sectional medians and breadth are not a portfolio return.'
+      }
+      : benchmarkConclusion(metrics),
+    warnings: warningSummary(experiment.result?.warnings || experiment.summary?.warnings || []),
     failure: experiment.failure || null,
     reproductionOf: experiment.reproductionOf || null,
     caution: 'Robustness tests reduce some forms of research bias but do not establish future performance.',
-    appHash: appHash('experiments', experiment.id)
+    appHash: appHash('experiments', experiment.id, isPanel ? {
+      strategyId: spec.strategy.id,
+      strategyVersion: spec.strategy.version,
+      universeId: spec.universe.definitionId || spec.universe.id,
+      universeSnapshotId: spec.universe.snapshotId
+    } : {})
   };
 }
 
@@ -1092,7 +1196,9 @@ async function executeExperiment(action, values, services) {
         preview,
         resolved: {
           strategy: preview.spec.strategy,
-          dataset: preview.spec.marketData,
+          ...(preview.spec.type === 'panel-walk-forward'
+            ? { universe: preview.spec.universe }
+            : { dataset: preview.spec.marketData }),
           parameters: preview.spec.candidates
         }
       },
@@ -1191,6 +1297,7 @@ async function executeExperiment(action, values, services) {
     return {
       data: { summary: compactExperiment(experiment), report },
       markdown: report.markdown,
+      html: report.html,
       appHash: appHash('experiments', values['experiment-id'])
     };
   }

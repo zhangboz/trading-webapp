@@ -38,7 +38,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
-  closeDatabase?.();
+  await closeDatabase?.();
   fs.rmSync(temporaryDirectory, { recursive: true, force: true });
 });
 

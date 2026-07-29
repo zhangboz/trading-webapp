@@ -47,6 +47,14 @@ function validateMarketDataQuality({
   const rangeStartDate = requestedStartDate || startDate || null;
   const rangeEndDate = requestedEndDate || endDate || null;
   const allowedAdjustment = new Set(['raw', 'provider-adjusted', 'demo']);
+  if (bars.length === 0) {
+    errors.push(issue(
+      'error',
+      'EMPTY_DATASET',
+      'A dataset must contain at least one observed market-data bar.',
+      { observedBars: 0 }
+    ));
+  }
   if (!allowedAdjustment.has(adjustmentStatus)) {
     errors.push(issue('error', 'ADJUSTMENT_STATUS_REQUIRED', 'Adjustment status must explicitly be raw, provider-adjusted, or demo.', { observed: adjustmentStatus ?? null }));
   }

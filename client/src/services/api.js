@@ -365,4 +365,47 @@ export async function getTiingoAcquisitionReport(limit = 500) {
   return response.data.report
 }
 
+export async function listResearchUniverses(limit = 20) {
+  const response = await request(`/research-universes?limit=${encodeURIComponent(limit)}`)
+  return response.data
+}
+
+export async function getResearchUniverse(universeId) {
+  const response = await request(`/research-universes/${encodeURIComponent(universeId)}`)
+  return response.data.universe
+}
+
+export async function planUniverseAcquisition(universeId, input) {
+  const response = await request(`/research-universes/${encodeURIComponent(universeId)}/acquisition-plan`, {
+    method: 'POST',
+    body: JSON.stringify(input)
+  })
+  return response.data.plan
+}
+
+export async function acquireResearchUniverse(planId) {
+  const response = await request(`/universe-acquisitions/${encodeURIComponent(planId)}/run`, {
+    method: 'POST',
+    body: JSON.stringify({ confirmed: true, allowNetwork: true })
+  })
+  return response.data.acquisition
+}
+
+export async function getUniverseAcquisition(planId) {
+  const response = await request(`/universe-acquisitions/${encodeURIComponent(planId)}`)
+  return response.data.acquisition
+}
+
+export async function getUniverseSnapshot(snapshotId) {
+  const response = await request(`/universe-snapshots/${encodeURIComponent(snapshotId)}`)
+  return response.data.snapshot
+}
+
+export async function verifyUniverseSnapshot(snapshotId) {
+  const response = await request(`/universe-snapshots/${encodeURIComponent(snapshotId)}/verify`, {
+    method: 'POST'
+  })
+  return response.data.verification
+}
+
 export { normalizePortfolio }

@@ -52,7 +52,7 @@ function configuredFlag(name, fileValues, environment) {
 function dependencyStatus() {
   const dependencies = [
     ['express', __dirname],
-    ['sql.js', __dirname],
+    ['better-sqlite3', __dirname],
     ['vite', path.join(ROOT, 'client')]
   ];
   return dependencies.map(([name, lookup]) => {
@@ -119,8 +119,8 @@ async function doctorReport(values = {}, { environment = process.env, envPath = 
     sideEffectFree: true,
     runtime: {
       node: process.versions.node,
-      requiredNode: packageMetadata.engines?.node || '>=18',
-      supported: nodeMajor >= 18,
+      requiredNode: packageMetadata.engines?.node || '>=22',
+      supported: nodeMajor >= 22,
       platform: process.platform,
       architecture: process.arch
     },
@@ -144,10 +144,10 @@ async function doctorReport(values = {}, { environment = process.env, envPath = 
     },
     server: {
       ...server,
-      sharedDatabaseWriter: server.reachable ? 'server' : 'available-for-cli',
-      sharedCliMutationReady: !server.reachable
+      sharedDatabaseWriter: server.reachable ? 'wal-shared' : 'available-for-cli',
+      sharedCliMutationReady: true
     },
-    ready: nodeMajor >= 18 && dependencies.every(item => item.ready)
+    ready: nodeMajor >= 22 && dependencies.every(item => item.ready)
   };
 }
 
@@ -251,7 +251,7 @@ async function smokeReport({ timeoutMs = 120000 } = {}) {
     };
   } finally {
     try {
-      serverModule?.closeDatabase();
+      await serverModule?.closeDatabase();
     } finally {
       for (const [name, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[name];

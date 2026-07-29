@@ -34,12 +34,12 @@ test('read-only database lifecycle never creates or changes the database and rej
     assert.equal(fs.existsSync(databasePath), false);
     assert.deepEqual(server.getBacktestService().listStrategies(), []);
     assertReadOnlyWriteRejected();
-    server.closeDatabase();
+    await server.closeDatabase();
     assert.equal(fs.existsSync(databasePath), false);
 
     await server.initDB({ silent: true });
     assert.ok(server.getBacktestService().listStrategies().length > 0);
-    server.closeDatabase();
+    await server.closeDatabase();
 
     const originalBytes = fs.readFileSync(databasePath);
     const originalModifiedTime = fs.statSync(databasePath).mtimeMs;
@@ -47,12 +47,12 @@ test('read-only database lifecycle never creates or changes the database and rej
     await server.initDB({ silent: true, readOnly: true });
     assert.ok(server.getBacktestService().listStrategies().length > 0);
     assertReadOnlyWriteRejected();
-    server.closeDatabase();
+    await server.closeDatabase();
 
     assert.deepEqual(fs.readFileSync(databasePath), originalBytes);
     assert.equal(fs.statSync(databasePath).mtimeMs, originalModifiedTime);
   } finally {
-    server.closeDatabase();
+    await server.closeDatabase();
     if (previousDatabasePath === undefined) delete process.env.TRADING_DB_PATH;
     else process.env.TRADING_DB_PATH = previousDatabasePath;
     if (previousScheduler === undefined) delete process.env.TIINGO_SCHEDULER_ENABLED;

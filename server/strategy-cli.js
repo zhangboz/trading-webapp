@@ -153,7 +153,7 @@ async function main() {
     })}\n`);
     process.exitCode = 1;
   } finally {
-    serverModule?.closeDatabase();
+    await serverModule?.closeDatabase();
   }
 }
 

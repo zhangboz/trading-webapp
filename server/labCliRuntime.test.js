@@ -44,22 +44,15 @@ test('invalid cross-option input is rejected before the database loader runs', a
   assert.equal(loaded, false);
 });
 
-test('shared persistent mutations fail closed while the app server owns the database', async () => {
+test('native WAL storage permits confirmed shared mutations while the app server is reachable', async () => {
   const definition = COMMAND_MAP.get('backtest.run');
-  await assert.rejects(
-    assertSharedMutationAvailable(definition, DEFAULT_DATABASE, {
-      serverStatus: async () => ({
-        reachable: true,
-        host: '127.0.0.1',
-        port: 3002
-      })
-    }),
-    error => {
-      assert.equal(error.apiCode, 'CLI_SHARED_DATABASE_IN_USE');
-      assert.match(error.message, /Stop the server/);
-      return true;
-    }
-  );
+  await assert.doesNotReject(assertSharedMutationAvailable(definition, DEFAULT_DATABASE, {
+    serverStatus: async () => ({
+      reachable: true,
+      host: '127.0.0.1',
+      port: 3002
+    })
+  }));
 
   await assert.doesNotReject(assertSharedMutationAvailable(
     definition,

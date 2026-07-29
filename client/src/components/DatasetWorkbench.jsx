@@ -5,9 +5,13 @@ import {
   getDatasetQuality,
   getMarketDataProviderCapabilities,
   getTiingoStatus,
+  getUniverseAcquisition,
   importDatasetPreview,
+  acquireResearchUniverse,
   listDatasets,
   listDatasetSnapshots,
+  listResearchUniverses,
+  planUniverseAcquisition,
   persistDatasetRefresh,
   previewDataset,
   previewDatasetRefresh,
@@ -433,20 +437,169 @@ function TiingoCachePanel({ onSynced }) {
   </section>
 }
 
+function UniverseCatalog({ catalog, onReload, onDatasetsChanged }) {
+  const [plans, setPlans] = useState({})
+  const [progress, setProgress] = useState({})
+  const [busy, setBusy] = useState('')
+  const [error, setError] = useState(null)
+  const definitions = catalog?.definitions || []
+  const snapshots = catalog?.snapshots || []
+
+  const preview = async definition => {
+    setBusy(`plan:${definition.id}`)
+    setError(null)
+    try {
+      const plan = await planUniverseAcquisition(definition.id, {
+        startDate: definition.requestedRange.startDate,
+        endDate: definition.requestedRange.endDate,
+        cacheMode: 'cache-first',
+        includeSupport: true
+      })
+      setPlans(previous => ({ ...previous, [definition.id]: plan }))
+      await onReload()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const acquire = async definition => {
+    const plan = plans[definition.id]
+    if (!plan) return
+    setBusy(`acquire:${definition.id}`)
+    setError(null)
+    let timer
+    try {
+      const operation = acquireResearchUniverse(plan.id)
+      timer = setInterval(() => {
+        getUniverseAcquisition(plan.id)
+          .then(next => setProgress(previous => ({ ...previous, [definition.id]: next })))
+          .catch(() => {})
+      }, 700)
+      const acquisition = await operation
+      setProgress(previous => ({ ...previous, [definition.id]: acquisition }))
+      await Promise.all([onReload(), onDatasetsChanged()])
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      clearInterval(timer)
+      setBusy('')
+    }
+  }
+
+  if (!definitions.length) return null
+  return (
+    <section className="universe-catalog card" aria-labelledby="universe-catalog-title">
+      <div className="section-heading-inline">
+        <div>
+          <p className="card-title">Research universes</p>
+          <h2 id="universe-catalog-title">Test ideas across markets, not just tickers</h2>
+          <p>A named universe locks the membership, categories, data range, and exact snapshots used by panel experiments.</p>
+        </div>
+        <span className="count-badge">{definitions.length}</span>
+      </div>
+      {error && <div className="error-message">{error}</div>}
+      <div className="universe-card-grid">
+        {definitions.map(definition => {
+          const latest = snapshots.find(item => (item.definitionId || item.definition?.id) === definition.id)
+          const plan = plans[definition.id]
+          const acquisition = progress[definition.id]
+          const members = definition.members || []
+          const support = definition.supportSeries || []
+          const categories = [...new Set(members.map(item => item.category))]
+          const resolvedCount = latest?.members?.length || 0
+          return (
+            <article key={definition.id} className="universe-card">
+              <div className="universe-card-heading">
+                <div><strong>{definition.name}</strong><span>{definition.id}</span></div>
+                <span className={latest ? 'universe-ready' : 'universe-incomplete'}>{latest ? 'Ready for panel research' : 'Needs data'}</span>
+              </div>
+              <p>{definition.description}</p>
+              <div className="universe-coverage">
+                <span><strong>{resolvedCount}/{members.length}</strong> research members resolved</span>
+                <span><strong>{categories.length}</strong> asset categories</span>
+                <span><strong>{support.length}</strong> optional support series</span>
+              </div>
+              <div className="universe-category-chips">{categories.map(category => <span key={category}>{category.replaceAll('-', ' ')}</span>)}</div>
+              {latest && <small>Immutable snapshot {shortHash(latest.hash)} · {latest.members.length} members</small>}
+              {plan && (
+                <div className={plan.summary?.canAcquire ? 'universe-plan allowed' : 'universe-plan blocked'}>
+                  <strong>{plan.summary?.projectedUpstreamRequests || 0} projected provider calls · {bytes(plan.summary?.projectedResponseBytes)}</strong>
+                  <span>{plan.summary?.fullyCoveredSeriesCount || 0} series already covered locally; {(plan.summary?.totalSeriesCount || 0) - (plan.summary?.fullyCoveredSeriesCount || 0)} need provider work.</span>
+                  {(plan.summary?.blockingReasons || []).map(reason => <span key={reason}>Blocked: {reason}</span>)}
+                </div>
+              )}
+              {acquisition && (
+                <div className="universe-acquisition-progress" aria-live="polite">
+                  <div><strong>{acquisition.state}</strong><span>{acquisition.progress.completed} of {acquisition.progress.total} complete{acquisition.progress.failed ? ` · ${acquisition.progress.failed} failed` : ''}</span></div>
+                  <div className="experiment-progress-track"><span style={{ width: `${acquisition.progress.total ? (acquisition.progress.completed + acquisition.progress.failed) / acquisition.progress.total * 100 : 0}%` }} /></div>
+                  {acquisition.members?.find(item => item.state === 'running') && <small>Now acquiring {acquisition.members.find(item => item.state === 'running').symbol}</small>}
+                </div>
+              )}
+              <div className="universe-card-actions">
+                <button type="button" disabled={Boolean(busy)} onClick={() => preview(definition)}>
+                  {busy === `plan:${definition.id}` ? 'Checking coverage…' : 'Preview acquisition'}
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={Boolean(busy) || !plan?.summary?.canAcquire}
+                  onClick={() => acquire(definition)}
+                >
+                  {busy === `acquire:${definition.id}` ? 'Acquiring serially…' : 'Acquire reviewed plan'}
+                </button>
+              </div>
+            </article>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
+
 function DatasetWorkbench({ datasetId, navigate }) {
   const [datasets, setDatasets] = useState([])
+  const [universeCatalog, setUniverseCatalog] = useState(null)
   const [capabilities, setCapabilities] = useState(null)
   const [error, setError] = useState(null)
   const [showAddData, setShowAddData] = useState(false)
+  const [search, setSearch] = useState('')
+  const [category, setCategory] = useState('all')
+  const [page, setPage] = useState(1)
+  const pageSize = 12
   const refresh = useCallback(async () => {
     try {
-      const [items, manifest] = await Promise.all([listDatasets(), getMarketDataProviderCapabilities()])
-      setDatasets(items); setCapabilities(manifest); setError(null)
+      const [items, manifest, universes] = await Promise.all([
+        listDatasets(),
+        getMarketDataProviderCapabilities(),
+        listResearchUniverses()
+      ])
+      setDatasets(items); setCapabilities(manifest); setUniverseCatalog(universes); setError(null)
       return items
     } catch (requestError) { setError(requestError.message); return [] }
   }, [])
   useEffect(() => { refresh() }, [refresh])
   const counts = useMemo(() => datasets.reduce((result, item) => ({ ...result, [item.provider.kind]: (result[item.provider.kind] || 0) + 1 }), {}), [datasets])
+  const memberCategory = useMemo(() => new Map(
+    (universeCatalog?.definitions || []).flatMap(definition => (
+      [...(definition.members || []), ...(definition.supportSeries || [])]
+        .map(item => [item.symbol, item.category])
+    ))
+  ), [universeCatalog])
+  const categories = useMemo(() => [...new Set(memberCategory.values())].sort(), [memberCategory])
+  const filteredDatasets = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    return datasets.filter(item => {
+      const matchesQuery = !query || [item.symbol, item.name, item.provider?.label]
+        .some(value => String(value || '').toLowerCase().includes(query))
+      const matchesCategory = category === 'all' || memberCategory.get(item.symbol) === category
+      return matchesQuery && matchesCategory
+    })
+  }, [category, datasets, memberCategory, search])
+  const totalPages = Math.max(1, Math.ceil(filteredDatasets.length / pageSize))
+  const visibleDatasets = filteredDatasets.slice((Math.min(page, totalPages) - 1) * pageSize, Math.min(page, totalPages) * pageSize)
+  useEffect(() => { setPage(1) }, [search, category])
   if (datasetId) return <DatasetDetail datasetId={datasetId} navigate={navigate} onChanged={refresh} />
 
   return <div className="dataset-workbench-stack">
@@ -456,10 +609,17 @@ function DatasetWorkbench({ datasetId, navigate }) {
       <button className="dataset-add-action" type="button" onClick={() => setShowAddData(true)}>Add or refresh data</button>
     </section>
     {error && <div className="error-message">{error}</div>}
+    <UniverseCatalog catalog={universeCatalog} onReload={refresh} onDatasetsChanged={refresh} />
     <section className="dataset-catalog card">
       <div className="section-heading-inline"><div><p className="card-title">Available now</p><h2>Choose a dataset with confidence</h2><p>These snapshots are already local and ready for reproducible research.</p></div><span className="count-badge">{datasets.length}</span></div>
-      <div className="dataset-card-grid">{datasets.map(dataset => <button type="button" key={dataset.id} onClick={() => navigate({ page: 'datasets', datasetId: dataset.id })}><DatasetIdentity dataset={dataset} showHash={false} /></button>)}</div>
+      <div className="dataset-catalog-controls">
+        <label><span>Search datasets</span><input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="Symbol or dataset name" /></label>
+        <label><span>Asset category</span><select value={category} onChange={event => setCategory(event.target.value)}><option value="all">All categories</option>{categories.map(item => <option key={item} value={item}>{item.replaceAll('-', ' ')}</option>)}</select></label>
+      </div>
+      <div className="dataset-card-grid">{visibleDatasets.map(dataset => <button type="button" key={dataset.id} onClick={() => navigate({ page: 'datasets', datasetId: dataset.id })}><DatasetIdentity dataset={dataset} showHash={false} />{memberCategory.has(dataset.symbol) && <span className="dataset-category-tag">{memberCategory.get(dataset.symbol).replaceAll('-', ' ')}</span>}</button>)}</div>
+      {filteredDatasets.length > pageSize && <div className="dataset-pagination"><button type="button" disabled={page <= 1} onClick={() => setPage(value => Math.max(1, value - 1))}>Previous</button><span>Page {Math.min(page, totalPages)} of {totalPages} · {filteredDatasets.length} matching datasets</span><button type="button" disabled={page >= totalPages} onClick={() => setPage(value => Math.min(totalPages, value + 1))}>Next</button></div>}
       {!datasets.length && <div className="empty-card-state"><p>No datasets yet</p><span>Add a source below; invalid previews are never persisted.</span></div>}
+      {datasets.length > 0 && !filteredDatasets.length && <div className="empty-card-state"><p>No datasets match</p><span>Clear the search or choose another asset category.</span></div>}
     </section>
     <details
       className="dataset-advanced-panel"

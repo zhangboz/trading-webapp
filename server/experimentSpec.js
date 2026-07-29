@@ -137,7 +137,15 @@ function parameterGrid(compiled, rawSearchSpace = {}) {
 }
 
 function normalizeValidation(type, raw = {}) {
-  if (type === 'parameter-sweep') return { type: 'full-period' };
+  if (type === 'parameter-sweep') {
+    if (raw.lockedTestBars != null && Number(raw.lockedTestBars) !== 0) {
+      throw new ExperimentValidationError(
+        'LOCKED_TEST_REQUIRES_WALK_FORWARD',
+        'lockedTestBars is available only for walk-forward experiments'
+      );
+    }
+    return { type: 'full-period' };
+  }
   const mode = raw.mode || 'rolling';
   if (!['rolling', 'expanding'].includes(mode)) throw new ExperimentValidationError('INVALID_WALK_FORWARD_MODE', 'Walk-forward mode must be rolling or expanding');
   const trainingBars = Number(raw.trainingBars);

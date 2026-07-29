@@ -7,8 +7,8 @@ the human inspection surface.
 
 ## Start here
 
-After installing dependencies, run the side-effect-free discovery commands and
-the isolated acceptance check:
+Use Node.js 22 or newer. After installing dependencies, run the side-effect-free
+discovery commands and the isolated acceptance check:
 
 ```text
 npm ci
@@ -18,10 +18,16 @@ npm --silent run lab -- version
 npm --silent run lab -- smoke
 ```
 
+If `npm` is not on `PATH` in Codex Desktop, use workspace dependency discovery
+to obtain the bundled Node.js path, then invoke the same registry directly as
+`<NODE_PATH> server/lab-cli.js doctor` (and likewise for every other command).
+This is a runtime fallback only; `manifest` remains the source of truth and no
+application source inspection is required.
+
 `manifest` is the machine-readable source of truth for groups, actions, option
 types, mutation and network requirements, output contracts, and exit codes.
 Use `help` for concise usage. The command groups are `dataset`, `strategy`,
-`backtest`, `experiment`, and `portfolio`.
+`backtest`, `experiment`, `universe`, and `portfolio`.
 
 See [docs/agent-workflows.md](docs/agent-workflows.md) for the complete safe
 workflow and required result-reporting checklist.
@@ -38,22 +44,26 @@ workflow and required result-reporting checklist.
   appropriate only when the user wants the result visible in the app. Use
   `--db ABSOLUTE_PATH` for isolated durable work. `smoke` always uses a temporary
   offline database and does not populate the shared app.
-- The shared SQL.js database has exactly one writer. `doctor` reports whether
-  the app server owns it. If the server is reachable, read commands are safe but
-  the CLI rejects shared mutations. Stop the server cleanly, run the confirmed
-  CLI mutation, then restart the server so the human UI loads the new result.
-  Never write the shared database concurrently from the server and CLI.
+- The app and CLI share native SQLite in WAL mode. A confirmed CLI mutation may
+  safely use `data/trading.db` while the localhost server is running; keep
+  transactions short and handle a busy/locked response as a failed action
+  instead of retrying indefinitely. Refresh the human UI to see committed state.
+- For isolated research that should reuse the app's immutable market-data
+  catalog, combine `--db ABSOLUTE_RESEARCH_PATH` with
+  `--catalog-db ABSOLUTE_CATALOG_PATH`. Catalog records are attached read-only;
+  research runs and experiments are written only to `--db`. Use the same pair
+  for the entire journey.
 - On a fresh checkout with no shared database, initialize deterministic schemas,
   built-in strategies, and synthetic demo data with
   `npm --silent run lab -- bootstrap --yes`. Bootstrap is offline, disables
   background scheduling, and must not be described as acquiring real data.
 - Every state-changing action requires `--yes`. Inspect or validate first, and
-  state exactly what will be persisted. Some dataset previews persist a review
-  artifact and are therefore also marked as mutations in `manifest`.
+  state exactly what will be persisted. Some previews and `universe plan`
+  persist a review artifact and are therefore also marked as mutations in
+  `manifest`.
 - `doctor`, `manifest`, `help`, and `version` are side-effect-free.
-  Database-backed read commands open a disposable in-memory view: compatibility
-  migrations run only in memory, and no seed rows, timestamps, migrations, or
-  bytes are written back to the selected database.
+  Database-backed read commands open the selected database read-only and do not
+  persist seed rows, timestamps, migrations, or other bytes.
 - Keep the server bound to localhost. Do not opt into a LAN bind or expose the
   unauthenticated single-user APIs unless the user explicitly requests it and
   accepts the security implications.
@@ -66,8 +76,8 @@ workflow and required result-reporting checklist.
 ## Canonical working pattern
 
 1. Run `doctor` and inspect `manifest`.
-2. If shared state is missing, bootstrap it; if the server owns shared state,
-   stop it before a shared mutation.
+2. If shared state is missing, bootstrap it. The localhost server may remain
+   running during confirmed shared CLI mutations.
 3. Resolve an immutable dataset snapshot explicitly.
 4. Preview or validate before any state change.
 5. Pass `--yes` only for the reviewed mutation.
@@ -90,7 +100,47 @@ npm --silent run lab -- backtest reproduce --run-id RUN_ID --yes
 ```
 
 Append `--db ABSOLUTE_PATH` after the action's other options when isolation is
-required. Use the same database path for every command in one journey.
+required. Add `--catalog-db ABSOLUTE_PATH_TO_SHARED_DB` when isolated work should
+read the shared immutable market-data catalog. Use the same paths for every
+command in one journey.
+
+## Named-universe and panel research
+
+The built-in `cross-asset-etf-core-v1` universe has 15 research members:
+SPY, QQQ, IWM, VTI; EFA, EEM; TLT, SHY, TIP; AGG, LQD, HYG; and GLD, DBC,
+VNQ. BIL is an optional support series and cash-proxy context, not a research
+member or a silently accrued cash return. All universe evidence must retain its
+Tiingo EOD, provider-adjusted, daily provenance; never fill a missing member
+with demo data.
+
+Plan and review an acquisition before allowing network access:
+
+```text
+npm --silent run lab -- universe list
+npm --silent run lab -- universe show --universe-id cross-asset-etf-core-v1
+npm --silent run lab -- universe plan --universe-id cross-asset-etf-core-v1 --from 2010-01-01 --to 2026-07-28 --mode cache-first --yes
+npm --silent run lab -- universe acquire --plan-id PLAN_ID --yes --allow-network
+npm --silent run lab -- universe verify --snapshot-id UNIVERSE_SNAPSHOT_ID
+```
+
+`universe plan` is offline but persists the exact reviewed plan, so it requires
+`--yes`. `universe acquire` is resumable and requires both gates. Do not acquire
+when its returned guard, projected request/byte budget, or coverage checks reject
+the plan; the built-in hard ceilings are 16 projected upstream calls and
+64 MiB of projected response data.
+
+Use `panel-walk-forward` only with a preregistered `--hypothesis` and
+`--decision-rule`; both are part of the immutable spec identity. Defaults are
+756 training, 252 validation, 252 step, and 504 locked-test common daily
+sessions, with baseline selection costs and conservative stress costs. Hard
+caps are 20 candidates, 12 folds, and 5,000 member evaluations. Selection
+maximizes category-balanced median excess return, then prefers broader benchmark
+wins, lower category-balanced drawdown, and canonical parameter order.
+
+Report panel breadth and category/member excess returns, locked-test evidence,
+drawdown and Sharpe risk, parameter stability, cost sensitivity, warnings, and
+provenance. These cross-sectional medians summarize separate member backtests;
+they are not a portfolio return or an investment recommendation.
 
 ## Verification
 

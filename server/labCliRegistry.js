@@ -2,7 +2,8 @@
 
 const GLOBAL_OPTIONS = [
   { name: 'db', type: 'path', description: 'Use an explicit database file instead of the app database.' },
-  { name: 'format', type: 'string', choices: ['json', 'table', 'markdown', 'text'], default: 'json', description: 'Select the output renderer.' },
+  { name: 'catalog-db', type: 'path', description: 'Read immutable market-data catalog records from another database while keeping research writes in --db.' },
+  { name: 'format', type: 'string', choices: ['json', 'table', 'markdown', 'html', 'text'], default: 'json', description: 'Select the output renderer.' },
   { name: 'pretty', type: 'boolean', description: 'Pretty-print JSON output.' },
   { name: 'yes', type: 'boolean', description: 'Confirm a persistent mutation.' },
   { name: 'allow-network', type: 'boolean', description: 'Allow an explicitly network-capable provider action.' }
@@ -29,6 +30,11 @@ const datasetSelectorOptions = [
 ];
 
 const DATASET_SELECTOR_NAMES = datasetSelectorOptions.map(item => item.name);
+const universeSelectorOptions = [
+  stringOption('universe-id'),
+  stringOption('universe-snapshot-id')
+];
+const UNIVERSE_SELECTOR_NAMES = universeSelectorOptions.map(item => item.name);
 
 const strategySelectorOptions = [
   stringOption('strategy', { required: true }),
@@ -51,10 +57,14 @@ const experimentSpecOptions = [
   jsonOption('spec'),
   pathOption('spec-file'),
   ...datasetSelectorOptions,
+  ...universeSelectorOptions,
   stringOption('strategy'),
   stringOption('version', { default: 'latest' }),
-  stringOption('type', { choices: ['parameter-sweep', 'walk-forward'] }),
+  stringOption('type', { choices: ['parameter-sweep', 'walk-forward', 'panel-walk-forward'] }),
   stringOption('objective', { choices: ['total-return', 'excess-return', 'sharpe-ratio', 'calmar-ratio'] }),
+  stringOption('hypothesis'),
+  stringOption('decision-rule'),
+  stringOption('cash-proxy', { choices: ['zero', 'BIL'] }),
   numberOption('starting-cash', { minimum: 100, maximum: 1000000000 }),
   option('grid', 'grid', { repeatable: true }),
   stringOption('walk-mode', { choices: ['rolling', 'expanding'] }),
@@ -68,10 +78,14 @@ const experimentSpecOptions = [
 
 const guidedExperimentOptionNames = [
   ...DATASET_SELECTOR_NAMES,
+  ...UNIVERSE_SELECTOR_NAMES,
   'strategy',
   'version',
   'type',
   'objective',
+  'hypothesis',
+  'decision-rule',
+  'cash-proxy',
   'starting-cash',
   'grid',
   'walk-mode',
@@ -117,8 +131,14 @@ const experimentInputConstraints = [
   {
     type: 'unlessAnyRequireAny',
     unless: ['spec', 'spec-file'],
-    options: DATASET_SELECTOR_NAMES,
-    description: 'Guided experiment input requires a dataset selector.'
+    options: [...DATASET_SELECTOR_NAMES, ...UNIVERSE_SELECTOR_NAMES],
+    description: 'Guided experiment input requires a dataset selector or a named universe selector.'
+  },
+  {
+    type: 'conflicts',
+    left: DATASET_SELECTOR_NAMES,
+    right: UNIVERSE_SELECTOR_NAMES,
+    description: 'Choose either one dataset or one named universe, not both.'
   }
 ];
 
@@ -259,6 +279,32 @@ const COMMANDS = [
   ]),
   command('dataset', 'tiingo-report', 'Return a sanitized acquisition report.', [
     integerOption('limit', { default: 100, minimum: 1, maximum: 1000 })
+  ]),
+
+  command('universe', 'list', 'List named universe definitions, immutable snapshots, and recent acquisition state.', [
+    integerOption('limit', { default: 20, minimum: 1, maximum: 100 })
+  ]),
+  command('universe', 'show', 'Show one universe definition, snapshot, or acquisition record.', [
+    stringOption('universe-id'),
+    stringOption('snapshot-id'),
+    stringOption('acquisition-id')
+  ], {}, [{
+    type: 'exactlyOne',
+    options: ['universe-id', 'snapshot-id', 'acquisition-id'],
+    description: 'Select exactly one universe definition, immutable snapshot, or acquisition.'
+  }]),
+  command('universe', 'plan', 'Estimate a guarded, resumable Tiingo acquisition without contacting the provider.', [
+    stringOption('universe-id', { default: 'cross-asset-etf-core-v1' }),
+    stringOption('from', { required: true }),
+    stringOption('to', { required: true }),
+    stringOption('mode', { choices: ['cache-first', 'cache-only', 'refresh-tail', 'force-revalidate'], default: 'cache-first' }),
+    booleanOption('include-support', { default: true })
+  ], { persistentMutation: true }),
+  command('universe', 'acquire', 'Run or resume a reviewed universe acquisition plan serially.', [
+    stringOption('plan-id', { required: true })
+  ], { persistentMutation: true, networkAccess: 'possible' }),
+  command('universe', 'verify', 'Verify every member of an immutable universe snapshot.', [
+    stringOption('snapshot-id', { required: true })
   ]),
 
   command('strategy', 'validate', 'Compile strategy source without saving it.', [

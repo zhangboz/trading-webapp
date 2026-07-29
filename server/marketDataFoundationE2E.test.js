@@ -29,7 +29,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
-  closeDatabase?.();
+  await closeDatabase?.();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -163,8 +163,10 @@ test('daily/minute ingestion, explicit research, mutation diagnostics, and immut
   assert.equal(refreshed.payload.data.dataset.providerMetadata.provenanceManifest.checksum.value, crypto.createHash('sha256').update(refreshedCsv).digest('hex'));
   assert.notEqual(refreshed.payload.data.dataset.currentSnapshot.hash, daily.dataset.currentSnapshot.hash);
   const verification = await post(`/api/datasets/${daily.dataset.id}/snapshots/${daily.dataset.currentSnapshot.id}/verify`, {});
-  assert.equal(verification.payload.data.verification.matches, false);
-  assert.ok(verification.payload.data.verification.counts.changed > 0);
+  assert.equal(verification.payload.data.verification.matches, true);
+  assert.equal(verification.payload.data.verification.counts.changed, 0);
+  assert.equal(verification.payload.data.verification.comparedWithAssociatedRevision, true);
+  assert.equal(verification.payload.data.verification.isCurrentRevision, false);
 
   const reproducedRun = await post(`/api/backtests/${run.id}/reproduce`, {});
   assert.equal(reproducedRun.payload.data.run.state, 'completed');

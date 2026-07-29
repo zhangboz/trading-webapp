@@ -154,6 +154,7 @@ function applyBacktestSchema(db) {
       current_work_json TEXT,
       request_json TEXT NOT NULL,
       result_json TEXT,
+      summary_json TEXT,
       report_json TEXT,
       failure_code TEXT,
       failure_message TEXT,
@@ -165,6 +166,9 @@ function applyBacktestSchema(db) {
       cancel_requested_at TEXT,
       recovery_count INTEGER NOT NULL DEFAULT 0,
       reproduced_from_experiment_id TEXT,
+      lease_owner TEXT,
+      lease_expires_at TEXT,
+      heartbeat_at TEXT,
       FOREIGN KEY (spec_id) REFERENCES experiment_specs(id)
     );
 
@@ -175,6 +179,10 @@ function applyBacktestSchema(db) {
       role TEXT NOT NULL,
       fold INTEGER,
       candidate_index INTEGER,
+      symbol TEXT,
+      category TEXT,
+      evidence_hash TEXT,
+      benchmark_verdict TEXT,
       parameters_json TEXT NOT NULL,
       execution_profile_json TEXT NOT NULL,
       data_json TEXT NOT NULL,
@@ -361,6 +369,25 @@ function applyBacktestSchema(db) {
   for (const [name, definition] of snapshotMetadataColumns) {
     ensureColumn(db, 'market_data_snapshots', name, definition);
   }
+  const experimentCoordinationColumns = [
+    ['summary_json', 'TEXT'],
+    ['lease_owner', 'TEXT'],
+    ['lease_expires_at', 'TEXT'],
+    ['heartbeat_at', 'TEXT']
+  ];
+  for (const [name, definition] of experimentCoordinationColumns) {
+    ensureColumn(db, 'experiments', name, definition);
+  }
+  const experimentEvaluationEvidenceColumns = [
+    ['symbol', 'TEXT'],
+    ['category', 'TEXT'],
+    ['evidence_hash', 'TEXT'],
+    ['benchmark_verdict', 'TEXT']
+  ];
+  for (const [name, definition] of experimentEvaluationEvidenceColumns) {
+    ensureColumn(db, 'experiment_evaluations', name, definition);
+  }
+  db.run('CREATE INDEX IF NOT EXISTS idx_experiments_lease ON experiments(state, lease_expires_at)');
 
   const insert = db.prepare(`
     INSERT OR IGNORE INTO strategy_definitions (

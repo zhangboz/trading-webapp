@@ -11,6 +11,7 @@ const parameterModuleUrl = pathToFileURL(path.join(__dirname, '..', 'client', 's
 const runIdentityModuleUrl = pathToFileURL(path.join(__dirname, '..', 'client', 'src', 'utils', 'runIdentity.js')).href;
 const sourceProvenanceModuleUrl = pathToFileURL(path.join(__dirname, '..', 'client', 'src', 'utils', 'sourceProvenance.js')).href;
 const chartSeriesModuleUrl = pathToFileURL(path.join(__dirname, '..', 'client', 'src', 'utils', 'chartSeries.js')).href;
+const appRouteModuleUrl = pathToFileURL(path.join(__dirname, '..', 'client', 'src', 'utils', 'appRoute.js')).href;
 
 test('date input defaults use local calendar fields instead of UTC slicing', async () => {
   const { formatLocalDate, localDateOffset } = await import(moduleUrl);
@@ -98,4 +99,35 @@ test('large chart histories are bounded without losing endpoints or extrema', as
   assert.deepEqual(points[0], { index: 0, value: values[0] });
   assert.deepEqual(points.at(-1), { index: values.length - 1, value: values.at(-1) });
   assert.deepEqual(seriesBounds(points), { minimum: -500, maximum: 900 });
+});
+
+test('experiment deep links preserve named-universe context and remain backward compatible', async () => {
+  const { buildAppHash, parseAppRoute } = await import(appRouteModuleUrl);
+  const hash = buildAppHash({
+    page: 'experiments',
+    experimentId: 'exp_panel',
+    strategyId: 'sma-crossover',
+    version: 4,
+    universeId: 'cross-asset-etf-core-v1',
+    universeSnapshotId: 'usnap_123',
+    workflowStep: 'robustness'
+  });
+  assert.equal(
+    hash,
+    '#/experiments/exp_panel?strategy=sma-crossover&version=4&universe=cross-asset-etf-core-v1&universeSnapshot=usnap_123&step=robustness'
+  );
+  assert.deepEqual(parseAppRoute(hash), {
+    page: 'experiments',
+    experimentId: 'exp_panel',
+    strategyId: 'sma-crossover',
+    version: '4',
+    universeId: 'cross-asset-etf-core-v1',
+    universeSnapshotId: 'usnap_123',
+    workflowStep: 'robustness'
+  });
+  assert.deepEqual(parseAppRoute('#/experiments?dataset=ds_spy&snapshot=mds_spy'), {
+    page: 'experiments',
+    datasetId: 'ds_spy',
+    snapshotId: 'mds_spy'
+  });
 });

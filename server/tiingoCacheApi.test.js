@@ -68,7 +68,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
-  closeDatabase?.();
+  await closeDatabase?.();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -135,7 +135,9 @@ test('Tiingo API estimates, caches, reuses raw/adjusted fields, and creates immu
   const oldSnapshot = await requestJson(`/api/datasets/${adjustedDataset.id}/snapshots/${originalSnapshotId}/verify`, { method: 'POST', body: '{}' });
   assert.equal(oldSnapshot.status, 200);
   assert.equal(oldSnapshot.body.data.verification.comparedWithSameRevision, false);
-  assert.ok(oldSnapshot.body.data.verification.counts.changed >= 1);
+  assert.equal(oldSnapshot.body.data.verification.comparedWithAssociatedRevision, true);
+  assert.equal(oldSnapshot.body.data.verification.matches, true);
+  assert.equal(oldSnapshot.body.data.verification.counts.changed, 0);
 
   const cacheVerification = await requestJson('/api/tiingo/cache/verify', { method: 'POST', body: JSON.stringify({ symbol: 'SPY' }) });
   assert.equal(cacheVerification.status, 200);

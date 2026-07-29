@@ -32,7 +32,7 @@ test.before(async () => {
 
 test.after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
-  closeDatabase?.();
+  await closeDatabase?.();
   fs.rmSync(temporaryDirectory, { recursive: true, force: true });
 });
 
@@ -106,7 +106,8 @@ test('capability and experiment APIs share durable services from preview through
   assert.equal(JSON.stringify(summaries.payload).length < 20000, true);
   const evaluation = await json(`/api/experiments/${created.id}/evaluations/eval_00001`);
   assert.equal(evaluation.payload.data.evaluation.sequence, 1);
-  assert.ok(evaluation.payload.data.evaluation.histories);
+  assert.equal(evaluation.payload.data.evaluation.evidenceRetention, 'compact');
+  assert.equal(evaluation.payload.data.evaluation.histories, undefined);
   const reproducedEvaluation = await json(`/api/experiments/${created.id}/evaluations/eval_00001/reproduce`, { method: 'POST' });
   assert.equal(reproducedEvaluation.response.status, 201);
   assert.deepEqual(reproducedEvaluation.payload.data.run.metrics, evaluation.payload.data.evaluation.metrics);

@@ -3,7 +3,7 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const fetch = require('node-fetch');
-const initSqlJs = require('sql.js');
+const { CATALOG_ALIAS, createNativeDatabase } = require('./nativeDatabase');
 
 const {
   calculateFees,
@@ -19,6 +19,7 @@ const { applyBacktestSchema } = require('./backtestSchema');
 const { createBacktestService, ServiceError } = require('./backtestService');
 const { createPortfolioBacktestService } = require('./portfolioBacktestService');
 const { createExperimentService } = require('./experimentService');
+const { compactLegacyExperimentEvidence } = require('./experimentEvidenceCompaction');
 const { capabilityManifest } = require('./strategyRegistry');
 const { MarketDataProviderRegistry } = require('./marketDataProvider');
 const { createCsvMarketDataProvider } = require('./csvMarketDataProvider');
@@ -27,6 +28,8 @@ const { createTiingoMarketDataProvider } = require('./tiingoMarketDataProvider')
 const { createTiingoCacheService } = require('./tiingoCacheService');
 const { applyTiingoCacheSchema } = require('./tiingoCacheSchema');
 const { createMarketDatasetService } = require('./marketDatasetService');
+const { applyResearchUniverseSchema } = require('./researchUniverseSchema');
+const { createResearchUniverseService } = require('./researchUniverseService');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
@@ -79,7 +82,9 @@ let experimentService = null;
 let marketDataProviderRegistry = null;
 let marketDatasetService = null;
 let tiingoCacheService = null;
+let researchUniverseService = null;
 let databaseReadOnly = false;
+let marketDataCatalog = null;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -139,9 +144,8 @@ app.use(cors({
 app.use(express.json({ limit: '6mb' }));
 
 function saveDB() {
-  if (databaseReadOnly) return;
-  const data = db.export();
-  fs.writeFileSync(dbPath, Buffer.from(data));
+  // Native SQLite commits changes incrementally. A full-file export is neither
+  // needed nor desirable; checkpoints are handled when the connection closes.
 }
 
 function assertDatabaseWritable() {
@@ -154,7 +158,7 @@ function assertDatabaseWritable() {
   }
 }
 
-function queryAll(sql, params = []) {
+function queryAllFromConnection(sql, params = []) {
   const stmt = db.prepare(sql);
   try {
     if (params.length > 0) stmt.bind(params);
@@ -164,6 +168,66 @@ function queryAll(sql, params = []) {
   } finally {
     stmt.free();
   }
+}
+
+const CATALOG_TABLES = Object.freeze([
+  'market_data_snapshots',
+  'market_datasets',
+  'market_dataset_revisions',
+  'market_dataset_bars',
+  'research_universe_definitions',
+  'universe_acquisition_plans',
+  'universe_acquisition_members',
+  'universe_snapshots'
+]);
+
+function queryAllFromCatalog(sql, params = []) {
+  const stmt = db.prepareCatalog(sql);
+  try {
+    if (params.length > 0) stmt.bind(params);
+    const results = [];
+    while (stmt.step()) results.push(stmt.getAsObject());
+    return results;
+  } finally {
+    stmt.free();
+  }
+}
+
+function catalogEligibleQuery(sql) {
+  const source = String(sql).trim();
+  return marketDataCatalog
+    && /^(SELECT|WITH)\b/i.test(source)
+    && CATALOG_TABLES.some(table => new RegExp(`\\b${table}\\b`).test(source))
+    && !source.includes(`${CATALOG_ALIAS}.`);
+}
+
+function mergeCatalogRows(primary, catalog, sql) {
+  if (!catalog.length) return primary;
+  if (!primary.length) return catalog;
+  if (/\b(COUNT|MIN|MAX|SUM|AVG)\s*\(/i.test(sql) && primary.length === 1 && catalog.length === 1) {
+    const primaryValues = Object.values(primary[0]);
+    const catalogValues = Object.values(catalog[0]);
+    const primaryHasEvidence = primaryValues.some(value => value != null && Number(value) !== 0);
+    const catalogHasEvidence = catalogValues.some(value => value != null && Number(value) !== 0);
+    if (!primaryHasEvidence && catalogHasEvidence) return catalog;
+    return primary;
+  }
+  const merged = [];
+  const seen = new Set();
+  for (const row of [...primary, ...catalog]) {
+    const identity = row.id == null ? JSON.stringify(row) : `id:${row.id}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    merged.push(row);
+  }
+  return merged;
+}
+
+function queryAll(sql, params = []) {
+  const primary = queryAllFromConnection(sql, params);
+  if (!catalogEligibleQuery(sql)) return primary;
+  const catalog = queryAllFromCatalog(sql, params);
+  return mergeCatalogRows(primary, catalog, sql);
 }
 
 function queryOne(sql, params = []) {
@@ -192,7 +256,6 @@ function withTransaction(work) {
     }
     db.run('COMMIT');
     transactionStarted = false;
-    saveDB();
     return result;
   } catch (error) {
     if (transactionStarted) {
@@ -201,10 +264,16 @@ function withTransaction(work) {
       } catch (rollbackError) {
         console.error('Database rollback failed:', rollbackError.message);
       }
-      saveDB();
     }
     throw error;
   }
+}
+
+function backupBeforeNativeMigration() {
+  if (!fs.existsSync(dbPath)) return null;
+  const backupPath = `${dbPath}.pre-native-sqlite-backup`;
+  if (!fs.existsSync(backupPath)) fs.copyFileSync(dbPath, backupPath, fs.constants.COPYFILE_EXCL);
+  return backupPath;
 }
 
 function roundCurrency(value) {
@@ -487,12 +556,16 @@ async function initDB({
 } = {}) {
   databaseReadOnly = readOnly === true;
   if (!databaseReadOnly && !fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
-  const SQL = await initSqlJs();
-  db = fs.existsSync(dbPath)
-    ? new SQL.Database(fs.readFileSync(dbPath))
-    : new SQL.Database();
+  const databaseExists = fs.existsSync(dbPath);
+  if (!databaseReadOnly && databaseExists) backupBeforeNativeMigration();
+  const ephemeralReadOnly = databaseReadOnly && !databaseExists;
+  db = createNativeDatabase(ephemeralReadOnly ? ':memory:' : dbPath, {
+    readonly: databaseReadOnly && databaseExists,
+    fileMustExist: databaseReadOnly && databaseExists,
+    wal: !databaseReadOnly
+  });
 
-  db.run(`
+  if (!databaseReadOnly || ephemeralReadOnly) db.run(`
     CREATE TABLE IF NOT EXISTS portfolios (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER DEFAULT 1,
@@ -568,27 +641,29 @@ async function initDB({
     `ALTER TABLE orders ADD COLUMN execution_price REAL`,
     `ALTER TABLE orders ADD COLUMN cancelled_reason TEXT`
   ];
-  for (const migration of migrations) {
-    try {
-      db.run(migration);
-    } catch (error) {
-      if (!/duplicate column name/i.test(error.message)) throw error;
+  if (!databaseReadOnly || ephemeralReadOnly) {
+    for (const migration of migrations) {
+      try {
+        db.run(migration);
+      } catch (error) {
+        if (!/duplicate column name/i.test(error.message)) throw error;
+      }
     }
+
+    applyBacktestSchema(db);
+    applyTiingoCacheSchema(db);
+    applyResearchUniverseSchema(db);
+
+    db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_symbol ON price_cache(symbol)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_date ON price_cache(date)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_orders_pending ON orders(status, symbol)');
   }
-
-  applyBacktestSchema(db);
-  applyTiingoCacheSchema(db);
-
-  db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_symbol ON price_cache(symbol)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_date ON price_cache(date)');
-  db.run('CREATE INDEX IF NOT EXISTS idx_orders_pending ON orders(status, symbol)');
 
   if (!databaseReadOnly) {
     if (!queryOne('SELECT id FROM portfolios WHERE id = 1')) {
       db.run('INSERT INTO portfolios (id, user_id, cash_balance) VALUES (1, 1, 10000)');
     }
     refreshDemoPriceDataIfNeeded({ silent });
-    saveDB();
   }
 
   backtestService = createBacktestService({
@@ -629,7 +704,22 @@ async function initDB({
     providerRegistry: marketDataProviderRegistry,
     backtestService
   });
+  researchUniverseService = createResearchUniverseService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    datasetService: marketDatasetService,
+    tiingoCacheService
+  });
   if (!databaseReadOnly) {
+    marketDatasetService.compactLegacyRevisionBars();
+    compactLegacyExperimentEvidence({
+      queryAll,
+      queryOne,
+      runSQL,
+      write: withTransaction
+    });
     const demoRange = queryOne("SELECT MIN(substr(timestamp, 1, 10)) AS start_date, MAX(substr(timestamp, 1, 10)) AS end_date FROM price_cache WHERE source = 'DEMO' AND symbol = 'AAPL'");
     if (demoRange?.start_date && demoRange?.end_date) {
       await marketDatasetService.ensureDefaultDemoDataset({ startDate: demoRange.start_date, endDate: demoRange.end_date });
@@ -641,6 +731,7 @@ async function initDB({
     runSQL,
     write: withTransaction,
     backtestService,
+    universeService: researchUniverseService,
     autoStart: !databaseReadOnly && backgroundWork,
     recoverOnStart: !databaseReadOnly && backgroundWork
   });
@@ -672,14 +763,32 @@ function getTiingoCacheService() {
   return tiingoCacheService;
 }
 
-function closeDatabase() {
+function getResearchUniverseService() {
+  if (!researchUniverseService) throw new Error('Database has not been initialized');
+  return researchUniverseService;
+}
+
+function attachMarketDataCatalog(catalogPath) {
+  if (!db) throw new Error('Database has not been initialized');
+  marketDataCatalog = db.attachReadOnlyCatalog(catalogPath);
+  return { ...marketDataCatalog };
+}
+
+function detachMarketDataCatalog() {
   if (!db) return;
-  experimentService?.stop().catch(() => {});
+  db.detachCatalog();
+  marketDataCatalog = null;
+}
+
+async function closeDatabase() {
+  if (!db) return;
+  await experimentService?.stop();
   experimentService = null;
   marketDatasetService = null;
   marketDataProviderRegistry = null;
   tiingoCacheService = null;
-  if (!databaseReadOnly) saveDB();
+  researchUniverseService = null;
+  marketDataCatalog = null;
   db.close();
   db = null;
   backtestService = null;
@@ -1561,6 +1670,96 @@ app.get('/api/datasets/:id', (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+app.get('/api/research-universes', (req, res, next) => {
+  try {
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+    res.json({
+      contract: 'ResearchUniverseCatalogResponse',
+      version: 1,
+      data: {
+        definitions: getResearchUniverseService().listDefinitions(),
+        snapshots: getResearchUniverseService().listSnapshots({ limit }),
+        acquisitions: getResearchUniverseService().listAcquisitions({ limit })
+      }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/research-universes/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ResearchUniverseResponse',
+      version: 1,
+      data: { universe: getResearchUniverseService().getDefinition(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/research-universes/:id/acquisition-plan', async (req, res, next) => {
+  try {
+    const service = getResearchUniverseService();
+    const options = {
+      startDate: req.body?.startDate,
+      endDate: req.body?.endDate,
+      cacheMode: req.body?.cacheMode || 'cache-first',
+      includeSupport: req.body?.includeSupport !== false
+    };
+    const plan = typeof service.createAcquisitionPlan === 'function'
+      ? await service.createAcquisitionPlan(String(req.params.id), options)
+      : await service.planAcquisition(String(req.params.id), options);
+    res.status(201).json({
+      contract: 'UniverseAcquisitionPlanResponse',
+      version: 1,
+      data: { plan }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/universe-acquisitions/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'UniverseAcquisitionResponse',
+      version: 1,
+      data: { acquisition: getResearchUniverseService().getAcquisition(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/universe-acquisitions/:id/run', async (req, res, next) => {
+  try {
+    const confirmed = req.body?.confirmed === true;
+    const allowNetwork = req.body?.allowNetwork === true;
+    const acquisition = await getResearchUniverseService().acquire(String(req.params.id), {
+      safetyGate: ({ networkRequired }) => confirmed && (!networkRequired || allowNetwork)
+    });
+    res.status(acquisition.state === 'completed' ? 201 : 202).json({
+      contract: 'UniverseAcquisitionResponse',
+      version: 1,
+      data: { acquisition }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/universe-snapshots/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'UniverseSnapshotResponse',
+      version: 1,
+      data: { snapshot: getResearchUniverseService().getSnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/universe-snapshots/:id/verify', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'UniverseSnapshotVerificationResponse',
+      version: 1,
+      data: { verification: getResearchUniverseService().verifySnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/experiments/preview', (req, res, next) => {
   try {
     res.json({
@@ -2077,11 +2276,14 @@ if (require.main === module) {
 
 module.exports = {
   app,
+  attachMarketDataCatalog,
   closeDatabase,
+  detachMarketDataCatalog,
   getBacktestService,
   getExperimentService,
   getMarketDatasetService,
   getPortfolioBacktestService,
+  getResearchUniverseService,
   getTiingoCacheService,
   initDB,
   startServer

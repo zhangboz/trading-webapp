@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { ServiceError } = require('./backtestService');
-const { compareSnapshotBars } = require('./marketDataSnapshot');
+const { compareSnapshotBars, createMarketDataSnapshot } = require('./marketDataSnapshot');
 const { validateMarketDataQuality } = require('./marketDataQuality');
 
 const DATASET_RECORD_VERSION = 1;
@@ -156,7 +156,17 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
   function getCurrentBars(id) {
     const row = datasetRow(id);
     if (!row.current_revision_id) throw new ServiceError(409, 'DATASET_HAS_NO_CURRENT_REVISION', `Dataset ${id} does not have a current revision`);
-    return queryAll('SELECT * FROM market_dataset_bars WHERE revision_id = ? ORDER BY timestamp ASC', [row.current_revision_id]).map(item => ({
+    return getRevisionBars(row.current_revision_id);
+  }
+
+  function getRevisionBars(revisionId) {
+    const rows = queryAll('SELECT * FROM market_dataset_bars WHERE revision_id = ? ORDER BY timestamp ASC', [revisionId]);
+    if (!rows.length) {
+      const revision = queryOne('SELECT snapshot_id FROM market_dataset_revisions WHERE id = ?', [revisionId]);
+      if (!revision) throw new ServiceError(404, 'DATASET_REVISION_NOT_FOUND', `Dataset revision ${revisionId} was not found`);
+      return backtestService.getMarketDataSnapshot(revision.snapshot_id, { includeBars: true }).bars;
+    }
+    return rows.map(item => ({
       contract: 'MarketBar', version: 1, symbol: item.symbol, timestamp: item.timestamp,
       timeframe: item.timeframe, open: Number(item.open), high: Number(item.high), low: Number(item.low),
       close: Number(item.close), volume: Number(item.volume), source: item.source,
@@ -258,9 +268,6 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
         ingestion.availableRange.firstTimestamp, ingestion.availableRange.lastTimestamp, ingestion.availableRange.barCount,
         ingestion.retrievedAt, JSON.stringify(ingestion.metadata || {}), JSON.stringify(quality), snapshot.id, snapshot.hash, createdAt
       ]);
-      for (const bar of bars) runSQL(`INSERT INTO market_dataset_bars (
-        revision_id, timestamp, symbol, timeframe, open, high, low, close, volume, source, provenance_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)` , [revisionId, bar.timestamp, bar.symbol, bar.timeframe, bar.open, bar.high, bar.low, bar.close, bar.volume, bar.source, JSON.stringify(bar.provenance || {})]);
       runSQL(`UPDATE market_datasets SET
         name = ?, provider_version = ?, provider_kind = ?, provider_label = ?, timezone = ?, session = ?,
         adjustment_status = ?, requested_start_date = ?, requested_end_date = ?,
@@ -317,13 +324,71 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
     const revision = queryOne('SELECT * FROM market_dataset_revisions WHERE dataset_id = ? AND snapshot_id = ?', [id, targetId]);
     if (!revision) throw new ServiceError(404, 'DATASET_SNAPSHOT_NOT_FOUND', `Snapshot ${targetId} is not associated with dataset ${id}`);
     const snapshot = backtestService.getMarketDataSnapshot(targetId, { includeBars: true });
-    const currentBars = getCurrentBars(id);
+    const revisionBars = getRevisionBars(revision.id);
     return {
       contract: 'MarketDatasetSnapshotVerification', version: 1, datasetId: id,
       snapshot: backtestService.getMarketDataSnapshot(targetId),
+      verifiedRevisionId: revision.id,
       currentRevisionId: row.current_revision_id,
       comparedWithSameRevision: row.current_revision_id === revision.id,
-      ...compareSnapshotBars(snapshot.bars, currentBars, { symbol: row.symbol, timeframe: row.timeframe, createdAt: now().toISOString() })
+      comparedWithAssociatedRevision: true,
+      isCurrentRevision: row.current_revision_id === revision.id,
+      ...compareSnapshotBars(snapshot.bars, revisionBars, { symbol: row.symbol, timeframe: row.timeframe, createdAt: now().toISOString() })
+    };
+  }
+
+  function compactLegacyRevisionBars() {
+    const revisions = queryAll(`
+      SELECT r.id, r.snapshot_id, r.snapshot_hash, COUNT(b.timestamp) AS duplicated_bar_count
+      FROM market_dataset_revisions r
+      JOIN market_dataset_bars b ON b.revision_id = r.id
+      GROUP BY r.id, r.snapshot_id, r.snapshot_hash
+      ORDER BY r.created_at ASC, r.id ASC
+    `);
+    let removedBars = 0;
+    for (const revision of revisions) {
+      const duplicateRows = queryAll(
+        'SELECT * FROM market_dataset_bars WHERE revision_id = ? ORDER BY timestamp ASC',
+        [revision.id]
+      );
+      const bars = duplicateRows.map(item => ({
+        contract: 'MarketBar',
+        version: 1,
+        symbol: item.symbol,
+        timestamp: item.timestamp,
+        timeframe: item.timeframe,
+        open: Number(item.open),
+        high: Number(item.high),
+        low: Number(item.low),
+        close: Number(item.close),
+        volume: Number(item.volume),
+        source: item.source,
+        provenance: parseJson(item.provenance_json, {})
+      }));
+      const recreated = createMarketDataSnapshot(bars, { createdAt: '1970-01-01T00:00:00.000Z' });
+      const stored = backtestService.getMarketDataSnapshot(revision.snapshot_id);
+      if (recreated.hash !== revision.snapshot_hash || stored.hash !== revision.snapshot_hash) {
+        throw new ServiceError(
+          500,
+          'DATASET_REVISION_COMPACTION_INTEGRITY_FAILED',
+          `Dataset revision ${revision.id} duplicate bars do not match its immutable snapshot`,
+          {
+            revisionId: revision.id,
+            snapshotId: revision.snapshot_id,
+            expectedHash: revision.snapshot_hash,
+            recreatedHash: recreated.hash,
+            storedHash: stored.hash
+          }
+        );
+      }
+      write(() => runSQL('DELETE FROM market_dataset_bars WHERE revision_id = ?', [revision.id]));
+      removedBars += duplicateRows.length;
+    }
+    return {
+      contract: 'MarketDatasetStorageCompaction',
+      version: 1,
+      verifiedRevisions: revisions.length,
+      removedBars
     };
   }
 
@@ -399,6 +464,7 @@ function createMarketDatasetService({ queryAll, queryOne, runSQL, write, provide
 
   return {
     capabilities: () => providerRegistry.capabilities(),
+    compactLegacyRevisionBars,
     createSnapshot,
     datasetForSnapshot,
     ensureDefaultDemoDataset,

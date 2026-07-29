@@ -99,4 +99,9 @@ test('candidate, fold, and total evaluation limits reject excessive workloads', 
     searchSpace: { fastPeriod: [2], slowPeriod: [5] },
     validation: { trainingBars: 95, validationBars: 10, stepBars: 10 }
   }, values), error => error.apiCode === 'INSUFFICIENT_BARS_FOR_WALK_FORWARD');
+  assert.throws(() => createExperimentSpec({
+    type: 'parameter-sweep',
+    searchSpace: { fastPeriod: [2], slowPeriod: [5] },
+    validation: { lockedTestBars: 5 }
+  }, values), error => error.apiCode === 'LOCKED_TEST_REQUIRES_WALK_FORWARD');
 });

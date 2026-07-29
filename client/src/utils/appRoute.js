@@ -3,6 +3,8 @@ const QUERY_FIELDS = [
   ['version', 'version'],
   ['dataset', 'datasetId'],
   ['snapshot', 'snapshotId'],
+  ['universe', 'universeId'],
+  ['universeSnapshot', 'universeSnapshotId'],
   ['fromRun', 'fromRun'],
   ['experiment', 'experimentId'],
   ['step', 'workflowStep']

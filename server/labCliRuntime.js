@@ -20,6 +20,7 @@ const {
   smokeReport
 } = require('./labCliSystem');
 const { executePortfolioAction } = require('./labCliPortfolio');
+const { executeUniverse } = require('./labCliUniverse');
 const {
   executeBacktest,
   executeDataset,
@@ -75,25 +76,12 @@ async function assertSharedMutationAvailable(
   databasePath,
   { serverStatus = localServerStatus } = {}
 ) {
-  if (!definition.effects.persistentMutation
-    || path.resolve(databasePath) !== path.resolve(DEFAULT_DATABASE)) {
-    return;
-  }
-  const status = await serverStatus();
-  if (!status.reachable) return;
-  throw new CliUsageError(
-    'The Trading Lab server currently owns the shared database. Stop the server, rerun this confirmed command, then restart the server to inspect the result.',
-    'CLI_SHARED_DATABASE_IN_USE',
-    {
-      databasePath,
-      server: {
-        host: status.host || '127.0.0.1',
-        port: status.port || 3002,
-        reachable: true
-      },
-      safeSequence: ['stop server', 'rerun command with --yes', 'restart server']
-    }
-  );
+  // Native SQLite runs the app and CLI in WAL mode with short IMMEDIATE
+  // transactions. The server no longer owns an exported in-memory copy, so a
+  // confirmed CLI mutation can safely share the database with the local UI.
+  void definition;
+  void databasePath;
+  void serverStatus;
 }
 
 function primitive(value) {
@@ -135,10 +123,13 @@ function tableRow(row) {
       state: row.state,
       type: row.type,
       strategy: row.strategy?.id,
+      universe: row.universe?.id,
       candidates: row.candidateCount,
       evaluations: row.totalEvaluations,
       return: row.metrics?.totalReturn,
       excess: row.metrics?.excessReturn,
+      panelExcess: row.panel?.categoryBalancedMedianExcessReturn,
+      breadth: row.panel?.benchmarkWinShare,
       drawdown: row.metrics?.maximumDrawdown,
       sharpe: row.metrics?.sharpeRatio,
       warnings: row.warnings?.map(item => item.code).join(', '),
@@ -217,6 +208,13 @@ function renderOutput(envelope, values, result = {}) {
     if (result.markdown) return result.markdown;
     return `\`\`\`json\n${JSON.stringify(envelope.data, null, 2)}\n\`\`\``;
   }
+  if (format === 'html') {
+    if (result.html) return result.html;
+    return `<pre>${JSON.stringify(envelope.data, null, 2)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')}</pre>`;
+  }
   if (format === 'text') {
     if (result.text) return result.text;
     return JSON.stringify(envelope.data, null, 2);
@@ -255,17 +253,32 @@ async function executeWithDatabase(definition, values, loadServer = () => requir
   let server;
   try {
     server = loadServer();
+    const needsExperimentWorker = definition.resource === 'experiment'
+      && (
+        definition.action === 'run'
+        || (definition.action === 'reproduce' && values.wait === true)
+      );
     await server.initDB({
       silent: true,
       readOnly: !definition.effects.persistentMutation,
-      backgroundWork: !(definition.resource === 'root' && definition.action === 'bootstrap')
+      backgroundWork: needsExperimentWorker
     });
+    if (values['catalog-db']) {
+      if (typeof server.attachMarketDataCatalog !== 'function') {
+        throw new CliUsageError(
+          'This Trading Lab runtime does not support --catalog-db',
+          'CLI_CATALOG_DATABASE_UNAVAILABLE'
+        );
+      }
+      server.attachMarketDataCatalog(values['catalog-db']);
+    }
     const services = {
       backtests: server.getBacktestService(),
       datasets: server.getMarketDatasetService(),
       experiments: server.getExperimentService(),
       portfolioBacktestService: server.getPortfolioBacktestService(),
-      tiingo: server.getTiingoCacheService()
+      tiingo: server.getTiingoCacheService(),
+      universes: server.getResearchUniverseService()
     };
     if (definition.resource === 'root' && definition.action === 'bootstrap') {
       const strategies = services.backtests.listStrategies();
@@ -315,6 +328,12 @@ async function executeWithDatabase(definition, values, loadServer = () => requir
         databasePath
       };
     }
+    if (definition.resource === 'universe') {
+      return {
+        result: await executeUniverse(definition.action, values, services),
+        databasePath
+      };
+    }
     if (definition.resource === 'portfolio') {
       return {
         result: await executePortfolioAction({
@@ -327,7 +346,7 @@ async function executeWithDatabase(definition, values, loadServer = () => requir
     }
     throw new Error(`No executor is available for ${commandName(definition)}`);
   } finally {
-    server?.closeDatabase();
+    await server?.closeDatabase();
     if (previousDatabasePath === undefined) delete process.env.TRADING_DB_PATH;
     else process.env.TRADING_DB_PATH = previousDatabasePath;
   }
