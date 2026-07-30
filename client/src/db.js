@@ -5,6 +5,7 @@ import Dexie from 'dexie'
  * Persists price history and ticker metadata across sessions
  */
 const db = new Dexie('TradingAppDB')
+export const PRICE_CACHE_VERSION = 3
 
 db.version(1).stores({
   // Price history: symbol + date as compound key for fast lookups
@@ -48,14 +49,18 @@ export const priceCache = {
    * Bulk insert prices (ignores duplicates via date+symbol unique constraint)
    */
   async savePrices(symbol, prices) {
+    const existingRecords = await db.prices.where('symbol').equals(symbol).toArray()
+    const existingIds = new Map(existingRecords.map(record => [record.date, record.id]))
     const records = prices.map(p => ({
+      ...(existingIds.has(p.date) ? { id: existingIds.get(p.date) } : {}),
       symbol,
       date: p.date,
       open: p.open,
       high: p.high,
       low: p.low,
       close: p.close,
-      volume: p.volume
+      volume: p.volume,
+      source: p.source
     }))
     
     // Use bulkPut to handle duplicates gracefully
@@ -63,13 +68,15 @@ export const priceCache = {
     
     // Update cache metadata
     if (prices.length > 0) {
-      const dates = prices.map(p => p.date).sort()
+      const savedRecords = await db.prices.where('symbol').equals(symbol).toArray()
+      const dates = savedRecords.map(record => record.date).sort()
       await db.cacheMeta.put({
         symbol,
+        version: PRICE_CACHE_VERSION,
         fetchedAt: Date.now(),
         dateStart: dates[0],
-        dateEnd: dates[dates.length - 1],
-        count: prices.length
+        dateEnd: dates.at(-1),
+        count: savedRecords.length
       })
     }
   },

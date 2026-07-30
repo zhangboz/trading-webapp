@@ -3,67 +3,577 @@ const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const fetch = require('node-fetch');
+const { CATALOG_ALIAS, createNativeDatabase } = require('./nativeDatabase');
+
+const {
+  calculateFees,
+  shouldTriggerOrder,
+  validateOrderInput
+} = require('./domain');
+const {
+  DEMO_DATA_VERSION,
+  DEMO_STOCKS,
+  generateDemoCandles
+} = require('./demoMarket');
+const { applyBacktestSchema } = require('./backtestSchema');
+const { createBacktestService, ServiceError } = require('./backtestService');
+const { createPortfolioBacktestService } = require('./portfolioBacktestService');
+const { createExperimentService } = require('./experimentService');
+const { compactLegacyExperimentEvidence } = require('./experimentEvidenceCompaction');
+const { capabilityManifest } = require('./strategyRegistry');
+const { MarketDataProviderRegistry } = require('./marketDataProvider');
+const { createCsvMarketDataProvider } = require('./csvMarketDataProvider');
+const { createDemoMarketDataProvider } = require('./demoMarketDataProvider');
+const { createTiingoMarketDataProvider } = require('./tiingoMarketDataProvider');
+const { createTiingoCacheService } = require('./tiingoCacheService');
+const { applyTiingoCacheSchema } = require('./tiingoCacheSchema');
+const { createMarketDatasetService } = require('./marketDatasetService');
+const { applyResearchUniverseSchema } = require('./researchUniverseSchema');
+const { createResearchUniverseService } = require('./researchUniverseService');
+
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
-const initSqlJs = require('sql.js');
-
 const app = express();
-const PORT = process.env.PORT || 3002;
+const PORT = normalizePort(process.env.PORT, 3002);
+const HOST = process.env.HOST || '127.0.0.1';
 const TIINGO_API_KEY = process.env.TIINGO_API_KEY;
-const FINNHUB_API_KEY = process.env.FINNHUB_API_KEY;
+const TIINGO_SCHEDULER_ENABLED = String(process.env.TIINGO_SCHEDULER_ENABLED || '').trim().toLowerCase() === 'true';
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
+const TICK_INTERVAL = 1000;
+const SCHEDULE_INTERVAL_MS = 60 * 60 * 1000;
+const dbPath = process.env.TRADING_DB_PATH
+  ? path.resolve(process.env.TRADING_DB_PATH)
+  : path.join(__dirname, '..', 'data', 'trading.db');
+const dbDir = path.dirname(dbPath);
 
-// Quote cache (in-memory, 5-second TTL)
-const quoteCache = new Map();
-const QUOTE_CACHE_TTL = 5000;
+const LOCAL_STOCKS = DEMO_STOCKS.map(({ symbol, name, exchange }) => ({
+  symbol,
+  name,
+  exchange
+}));
 
-// ============ Time Machine State ============
+const SOURCE_PRIORITY_SQL = `CASE source
+  WHEN 'tiingo-scheduled' THEN 1
+  WHEN 'yfinance-bulk' THEN 2
+  WHEN 'tiingo' THEN 3
+  WHEN 'yahoo' THEN 4
+  WHEN 'DEMO' THEN 100
+  ELSE 50
+END`;
+
 const timeMachine = {
-  mode: 'live', // 'live' or 'historical'
+  mode: 'live',
   currentTime: new Date(),
   isPaused: true,
   speed: { value: 1, unit: 'day' },
   intervalId: null
 };
 
-// Tick interval in milliseconds (1 second real-time)
-const TICK_INTERVAL = 1000;
+let db;
+let server;
+let schedulerIntervalId = null;
+let schedulerStartupTimeoutId = null;
+let isRateLimited = false;
+let rateLimitResetTime = null;
+let isSchedulerRunning = false;
+let backtestService = null;
+let portfolioBacktestService = null;
+let experimentService = null;
+let marketDataProviderRegistry = null;
+let marketDatasetService = null;
+let tiingoCacheService = null;
+let researchUniverseService = null;
+let databaseReadOnly = false;
+let marketDataCatalog = null;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
-
-// Database setup
-const dbPath = path.join(__dirname, '..', 'data', 'trading.db');
-const dbDir = path.dirname(dbPath);
-if (!fs.existsSync(dbDir)) {
-  fs.mkdirSync(dbDir, { recursive: true });
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
 }
 
-let db;
+function normalizePort(value, fallback) {
+  const port = Number(value);
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : fallback;
+}
 
-// Initialize database
-async function initDB() {
-  const SQL = await initSqlJs();
-  
-  if (fs.existsSync(dbPath)) {
-    const fileBuffer = fs.readFileSync(dbPath);
-    db = new SQL.Database(fileBuffer);
-  } else {
-    db = new SQL.Database();
+function parseAllowedOrigins() {
+  return new Set(
+    String(process.env.CORS_ORIGINS || '')
+      .split(',')
+      .map(origin => origin.trim().replace(/\/$/, ''))
+      .filter(Boolean)
+  );
+}
+
+const configuredOrigins = parseAllowedOrigins();
+
+function isAllowedOrigin(origin) {
+  if (!origin) return true;
+  const normalized = origin.replace(/\/$/, '');
+  if (configuredOrigins.has(normalized)) return true;
+
+  try {
+    const url = new URL(normalized);
+    return ['http:', 'https:'].includes(url.protocol)
+      && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+app.disable('x-powered-by');
+
+app.use((req, res, next) => {
+  if (req.headers.origin && !isAllowedOrigin(req.headers.origin)) {
+    return res.status(403).json({ error: 'Origin is not allowed' });
+  }
+  next();
+});
+
+app.use(cors({
+  origin(origin, callback) {
+    callback(null, isAllowedOrigin(origin));
+  },
+  methods: ['GET', 'POST', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Admin-Token']
+}));
+// CSV ingestion is explicitly bounded to 5 MiB by its adapter; the small
+// envelope above that limit leaves room for the versioned JSON request.
+app.use(express.json({ limit: '6mb' }));
+
+function saveDB() {
+  // Native SQLite commits changes incrementally. A full-file export is neither
+  // needed nor desirable; checkpoints are handled when the connection closes.
+}
+
+function assertDatabaseWritable() {
+  if (databaseReadOnly) {
+    throw new ServiceError(
+      409,
+      'DATABASE_READ_ONLY',
+      'Database mutations are unavailable because the database was initialized in read-only mode'
+    );
+  }
+}
+
+function queryAllFromConnection(sql, params = []) {
+  const stmt = db.prepare(sql);
+  try {
+    if (params.length > 0) stmt.bind(params);
+    const results = [];
+    while (stmt.step()) results.push(stmt.getAsObject());
+    return results;
+  } finally {
+    stmt.free();
+  }
+}
+
+const CATALOG_TABLES = Object.freeze([
+  'market_data_snapshots',
+  'market_datasets',
+  'market_dataset_revisions',
+  'market_dataset_bars',
+  'research_universe_definitions',
+  'universe_acquisition_plans',
+  'universe_acquisition_members',
+  'universe_snapshots'
+]);
+
+function queryAllFromCatalog(sql, params = []) {
+  const stmt = db.prepareCatalog(sql);
+  try {
+    if (params.length > 0) stmt.bind(params);
+    const results = [];
+    while (stmt.step()) results.push(stmt.getAsObject());
+    return results;
+  } finally {
+    stmt.free();
+  }
+}
+
+function catalogEligibleQuery(sql) {
+  const source = String(sql).trim();
+  return marketDataCatalog
+    && /^(SELECT|WITH)\b/i.test(source)
+    && CATALOG_TABLES.some(table => new RegExp(`\\b${table}\\b`).test(source))
+    && !source.includes(`${CATALOG_ALIAS}.`);
+}
+
+function mergeCatalogRows(primary, catalog, sql) {
+  if (!catalog.length) return primary;
+  if (!primary.length) return catalog;
+  if (/\b(COUNT|MIN|MAX|SUM|AVG)\s*\(/i.test(sql) && primary.length === 1 && catalog.length === 1) {
+    const primaryValues = Object.values(primary[0]);
+    const catalogValues = Object.values(catalog[0]);
+    const primaryHasEvidence = primaryValues.some(value => value != null && Number(value) !== 0);
+    const catalogHasEvidence = catalogValues.some(value => value != null && Number(value) !== 0);
+    if (!primaryHasEvidence && catalogHasEvidence) return catalog;
+    return primary;
+  }
+  const merged = [];
+  const seen = new Set();
+  for (const row of [...primary, ...catalog]) {
+    const identity = row.id == null ? JSON.stringify(row) : `id:${row.id}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    merged.push(row);
+  }
+  return merged;
+}
+
+function queryAll(sql, params = []) {
+  const primary = queryAllFromConnection(sql, params);
+  if (!catalogEligibleQuery(sql)) return primary;
+  const catalog = queryAllFromCatalog(sql, params);
+  return mergeCatalogRows(primary, catalog, sql);
+}
+
+function queryOne(sql, params = []) {
+  return queryAll(sql, params)[0] || null;
+}
+
+function runSQL(sql, params = []) {
+  assertDatabaseWritable();
+  db.run(sql, params);
+  return { changes: db.getRowsModified() };
+}
+
+function lastInsertId() {
+  return Number(queryOne('SELECT last_insert_rowid() AS id').id);
+}
+
+function withTransaction(work) {
+  assertDatabaseWritable();
+  let transactionStarted = false;
+  try {
+    db.run('BEGIN IMMEDIATE TRANSACTION');
+    transactionStarted = true;
+    const result = work();
+    if (result && typeof result.then === 'function') {
+      throw new Error('Database transaction callbacks must be synchronous');
+    }
+    db.run('COMMIT');
+    transactionStarted = false;
+    return result;
+  } catch (error) {
+    if (transactionStarted) {
+      try {
+        db.run('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Database rollback failed:', rollbackError.message);
+      }
+    }
+    throw error;
+  }
+}
+
+function backupBeforeNativeMigration() {
+  if (!fs.existsSync(dbPath)) return null;
+  const backupPath = `${dbPath}.pre-native-sqlite-backup`;
+  if (!fs.existsSync(backupPath)) fs.copyFileSync(dbPath, backupPath, fs.constants.COPYFILE_EXCL);
+  return backupPath;
+}
+
+function roundCurrency(value) {
+  return Number(Number(value).toFixed(2));
+}
+
+function roundPrice(value) {
+  return Number(Number(value).toFixed(4));
+}
+
+function isoDate(date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function normalizeSymbol(value) {
+  const symbol = String(value || '').trim().toUpperCase();
+  return /^[A-Z0-9.^-]{1,15}$/.test(symbol) ? symbol : null;
+}
+
+function isValidIsoDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && isoDate(parsed) === value;
+}
+
+function addDays(dateString, days) {
+  const date = new Date(`${dateString}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return isoDate(date);
+}
+
+function preferredPriceRows(symbol, throughDate, limit = 2) {
+  return queryAll(`
+    WITH ranked AS (
+      SELECT
+        id,
+        symbol,
+        substr(timestamp, 1, 10) AS trading_date,
+        timestamp,
+        timeframe,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        source,
+        provenance,
+        ROW_NUMBER() OVER (
+          PARTITION BY timestamp, timeframe
+          ORDER BY ${SOURCE_PRIORITY_SQL}, id DESC
+        ) AS source_rank
+      FROM price_cache
+      WHERE symbol = ?
+        AND timeframe = '1d'
+        AND substr(timestamp, 1, 10) <= ?
+    )
+    SELECT id, symbol, trading_date, timestamp, timeframe,
+           open, high, low, close, volume, source, provenance
+    FROM ranked
+    WHERE source_rank = 1
+    ORDER BY timestamp DESC
+    LIMIT ?
+  `, [symbol, throughDate, limit]);
+}
+
+function preferredHistoryRows(symbol, startDate, endDate, timeframe = '1d') {
+  return queryAll(`
+    WITH ranked AS (
+      SELECT
+        id,
+        symbol,
+        substr(timestamp, 1, 10) AS trading_date,
+        timestamp,
+        timeframe,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        source,
+        provenance,
+        ROW_NUMBER() OVER (
+          PARTITION BY timestamp, timeframe
+          ORDER BY ${SOURCE_PRIORITY_SQL}, id DESC
+        ) AS source_rank
+      FROM price_cache
+      WHERE symbol = ?
+        AND timeframe = ?
+        AND substr(timestamp, 1, 10) >= ?
+        AND substr(timestamp, 1, 10) <= ?
+    )
+    SELECT id, symbol, trading_date, timestamp, timeframe,
+           open, high, low, close, volume, source, provenance
+    FROM ranked
+    WHERE source_rank = 1
+    ORDER BY timestamp ASC
+  `, [symbol, timeframe, startDate, endDate]);
+}
+
+function parseProvenance(value) {
+  try {
+    return value ? JSON.parse(value) : {};
+  } catch {
+    return { raw: String(value) };
+  }
+}
+
+function normalizedMarketBars({ symbol, startDate, endDate, timeframe }) {
+  return preferredHistoryRows(symbol, startDate, endDate, timeframe).map(row => ({
+    contract: 'MarketBar',
+    version: 1,
+    symbol: row.symbol,
+    timestamp: row.timestamp,
+    timeframe: row.timeframe,
+    open: Number(row.open),
+    high: Number(row.high),
+    low: Number(row.low),
+    close: Number(row.close),
+    volume: Number(row.volume),
+    source: row.source,
+    provenance: parseProvenance(row.provenance)
+  }));
+}
+
+function getSimulationDate() {
+  return timeMachine.mode === 'live' ? new Date() : new Date(timeMachine.currentTime);
+}
+
+function getSimulationDateString() {
+  return isoDate(getSimulationDate());
+}
+
+function getSimulationTimestamp() {
+  return getSimulationDate().toISOString();
+}
+
+function getTimeMachineStatus() {
+  return {
+    mode: timeMachine.mode,
+    currentTime: getSimulationTimestamp(),
+    isPaused: timeMachine.mode === 'live' ? true : timeMachine.isPaused,
+    speed: { ...timeMachine.speed }
+  };
+}
+
+function getCurrentPrice(symbol) {
+  const row = preferredPriceRows(symbol, getSimulationDateString(), 1)[0];
+  const price = Number(row?.close);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+function serializePosition(position) {
+  return {
+    ...position,
+    id: Number(position.id),
+    portfolio_id: Number(position.portfolio_id),
+    quantity: Number(position.quantity),
+    average_cost: Number(position.average_cost)
+  };
+}
+
+function serializeOrder(order) {
+  if (!order) return null;
+  return {
+    ...order,
+    id: Number(order.id),
+    portfolio_id: Number(order.portfolio_id),
+    quantity: Number(order.quantity),
+    price: order.price == null ? null : Number(order.price),
+    execution_price: order.execution_price == null ? null : Number(order.execution_price)
+  };
+}
+
+function serializeTransaction(transaction) {
+  if (!transaction) return null;
+  return {
+    ...transaction,
+    id: Number(transaction.id),
+    portfolio_id: Number(transaction.portfolio_id),
+    quantity: Number(transaction.quantity),
+    price: Number(transaction.price),
+    fee: Number(transaction.fee),
+    spread_cost: Number(transaction.spread_cost),
+    sec_fee: Number(transaction.sec_fee),
+    total: Number(transaction.total)
+  };
+}
+
+function getPortfolioSnapshot() {
+  const portfolio = queryOne('SELECT * FROM portfolios WHERE id = 1');
+  if (!portfolio) throw new Error('Default portfolio is missing');
+  return {
+    id: Number(portfolio.id),
+    cash_balance: roundCurrency(portfolio.cash_balance),
+    positions: queryAll(
+      'SELECT * FROM positions WHERE portfolio_id = 1 ORDER BY symbol ASC'
+    ).map(serializePosition),
+    created_at: portfolio.created_at,
+    reset_at: portfolio.reset_at
+  };
+}
+
+function refreshDemoPriceDataIfNeeded({ silent = false } = {}) {
+  const storedVersion = Number(queryOne(
+    "SELECT value FROM app_metadata WHERE key = 'DEMO_DATA_VERSION'"
+  )?.value || 0);
+  const demoRowCount = Number(queryOne(
+    "SELECT COUNT(*) AS count FROM price_cache WHERE source = 'DEMO'"
+  )?.count || 0);
+  if (storedVersion >= DEMO_DATA_VERSION && demoRowCount > 0) return 0;
+
+  const end = new Date();
+  end.setUTCHours(0, 0, 0, 0);
+  const start = new Date(end);
+  start.setUTCFullYear(start.getUTCFullYear() - 3);
+  const rows = generateDemoCandles({
+    startDate: isoDate(start),
+    endDate: isoDate(end)
+  });
+  let transactionStarted = false;
+  let insert;
+
+  try {
+    db.run('BEGIN IMMEDIATE TRANSACTION');
+    transactionStarted = true;
+    db.run("DELETE FROM price_cache WHERE source = 'DEMO'");
+    insert = db.prepare(`
+      INSERT INTO price_cache (
+        symbol, date, timestamp, timeframe, open, high, low, close, volume, source, provenance
+      ) VALUES (?, ?, ?, '1d', ?, ?, ?, ?, ?, 'DEMO', ?)
+    `);
+    for (const row of rows) {
+      insert.run([
+        row.symbol,
+        row.date,
+        `${row.date}T00:00:00.000Z`,
+        row.open,
+        row.high,
+        row.low,
+        row.close,
+        row.volume,
+        JSON.stringify({
+          provider: 'deterministic-demo-generator',
+          datasetVersion: DEMO_DATA_VERSION,
+          seeded: true
+        })
+      ]);
+    }
+    insert.free();
+    insert = null;
+    db.run(`
+      INSERT INTO app_metadata (key, value)
+      VALUES ('DEMO_DATA_VERSION', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `, [String(DEMO_DATA_VERSION)]);
+    db.run('COMMIT');
+    transactionStarted = false;
+  } catch (error) {
+    if (insert) insert.free();
+    if (transactionStarted) db.run('ROLLBACK');
+    throw error;
   }
 
-  // Create tables
-  db.run(`
+  if (!silent) {
+    console.log(
+      `[Data] Migrated DEMO feed from v${storedVersion || 'none'} to v${DEMO_DATA_VERSION}; `
+        + `replaced ${demoRowCount} DEMO rows with ${rows.length} realistic deterministic rows.`
+    );
+  }
+  return rows.length;
+}
+
+async function initDB({
+  silent = false,
+  readOnly = false,
+  backgroundWork = true,
+  tiingoFetchImpl = fetch,
+  tiingoApiKey = () => TIINGO_API_KEY,
+  tiingoNow = () => new Date()
+} = {}) {
+  databaseReadOnly = readOnly === true;
+  if (!databaseReadOnly && !fs.existsSync(dbDir)) fs.mkdirSync(dbDir, { recursive: true });
+  const databaseExists = fs.existsSync(dbPath);
+  if (!databaseReadOnly && databaseExists) backupBeforeNativeMigration();
+  const ephemeralReadOnly = databaseReadOnly && !databaseExists;
+  db = createNativeDatabase(ephemeralReadOnly ? ':memory:' : dbPath, {
+    readonly: databaseReadOnly && databaseExists,
+    fileMustExist: databaseReadOnly && databaseExists,
+    wal: !databaseReadOnly
+  });
+
+  if (!databaseReadOnly || ephemeralReadOnly) db.run(`
     CREATE TABLE IF NOT EXISTS portfolios (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER DEFAULT 1,
       cash_balance REAL NOT NULL DEFAULT 10000,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       reset_at DATETIME
-    )
-  `);
+    );
 
-  db.run(`
     CREATE TABLE IF NOT EXISTS positions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       portfolio_id INTEGER NOT NULL,
@@ -72,10 +582,8 @@ async function initDB() {
       average_cost REAL NOT NULL,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (portfolio_id) REFERENCES portfolios(id)
-    )
-  `);
+    );
 
-  db.run(`
     CREATE TABLE IF NOT EXISTS orders (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       portfolio_id INTEGER NOT NULL,
@@ -88,10 +596,8 @@ async function initDB() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       filled_at DATETIME,
       FOREIGN KEY (portfolio_id) REFERENCES portfolios(id)
-    )
-  `);
+    );
 
-  db.run(`
     CREATE TABLE IF NOT EXISTS transactions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       portfolio_id INTEGER NOT NULL,
@@ -105,10 +611,8 @@ async function initDB() {
       total REAL NOT NULL,
       timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (portfolio_id) REFERENCES portfolios(id)
-    )
-  `);
+    );
 
-  db.run(`
     CREATE TABLE IF NOT EXISTS price_cache (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       symbol TEXT NOT NULL,
@@ -119,58 +623,414 @@ async function initDB() {
       close REAL,
       volume REAL,
       source TEXT DEFAULT 'tiingo',
+      timestamp TEXT,
+      timeframe TEXT NOT NULL DEFAULT '1d',
+      provenance TEXT NOT NULL DEFAULT '{}',
       UNIQUE(symbol, date, source)
-    )
+    );
+
+    CREATE TABLE IF NOT EXISTS app_metadata (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
 
-  // Schema migrations
-  try { db.run(`ALTER TABLE transactions ADD COLUMN sec_fee REAL NOT NULL DEFAULT 0`); } catch (e) {}
-  try { db.run(`ALTER TABLE transactions ADD COLUMN total REAL NOT NULL DEFAULT 0`); } catch (e) {}
+  const migrations = [
+    `ALTER TABLE transactions ADD COLUMN sec_fee REAL NOT NULL DEFAULT 0`,
+    `ALTER TABLE transactions ADD COLUMN total REAL NOT NULL DEFAULT 0`,
+    `ALTER TABLE orders ADD COLUMN execution_price REAL`,
+    `ALTER TABLE orders ADD COLUMN cancelled_reason TEXT`
+  ];
+  if (!databaseReadOnly || ephemeralReadOnly) {
+    for (const migration of migrations) {
+      try {
+        db.run(migration);
+      } catch (error) {
+        if (!/duplicate column name/i.test(error.message)) throw error;
+      }
+    }
 
-  // Create indexes
-  db.run(`CREATE INDEX IF NOT EXISTS idx_price_cache_symbol ON price_cache(symbol)`);
-  db.run(`CREATE INDEX IF NOT EXISTS idx_price_cache_date ON price_cache(date)`);
+    applyBacktestSchema(db);
+    applyTiingoCacheSchema(db);
+    applyResearchUniverseSchema(db);
 
-  // Initialize default portfolio
-  const result = db.exec(`SELECT COUNT(*) as count FROM portfolios WHERE id = 1`);
-  const count = result[0]?.values[0]?.[0] || 0;
-  if (count === 0) {
-    db.run(`INSERT INTO portfolios (id, user_id, cash_balance) VALUES (1, 1, 10000)`);
+    db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_symbol ON price_cache(symbol)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_price_cache_date ON price_cache(date)');
+    db.run('CREATE INDEX IF NOT EXISTS idx_orders_pending ON orders(status, symbol)');
   }
 
-  saveDB();
-  console.log(`Database initialized: ${dbPath}`);
+  if (!databaseReadOnly) {
+    if (!queryOne('SELECT id FROM portfolios WHERE id = 1')) {
+      db.run('INSERT INTO portfolios (id, user_id, cash_balance) VALUES (1, 1, 10000)');
+    }
+    refreshDemoPriceDataIfNeeded({ silent });
+  }
+
+  backtestService = createBacktestService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    loadMarketBars: normalizedMarketBars,
+    seedExamples: !databaseReadOnly
+  });
+  portfolioBacktestService = createPortfolioBacktestService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    backtestService
+  });
+  tiingoCacheService = createTiingoCacheService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    fetchImpl: tiingoFetchImpl,
+    apiKey: tiingoApiKey,
+    now: tiingoNow,
+    schedulerEnabled: TIINGO_SCHEDULER_ENABLED
+  });
+  marketDataProviderRegistry = new MarketDataProviderRegistry([
+    createDemoMarketDataProvider(),
+    createCsvMarketDataProvider(),
+    createTiingoMarketDataProvider({ cacheService: tiingoCacheService })
+  ]);
+  marketDatasetService = createMarketDatasetService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    providerRegistry: marketDataProviderRegistry,
+    backtestService
+  });
+  researchUniverseService = createResearchUniverseService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    datasetService: marketDatasetService,
+    tiingoCacheService
+  });
+  if (!databaseReadOnly) {
+    marketDatasetService.compactLegacyRevisionBars();
+    compactLegacyExperimentEvidence({
+      queryAll,
+      queryOne,
+      runSQL,
+      write: withTransaction
+    });
+    const demoRange = queryOne("SELECT MIN(substr(timestamp, 1, 10)) AS start_date, MAX(substr(timestamp, 1, 10)) AS end_date FROM price_cache WHERE source = 'DEMO' AND symbol = 'AAPL'");
+    if (demoRange?.start_date && demoRange?.end_date) {
+      await marketDatasetService.ensureDefaultDemoDataset({ startDate: demoRange.start_date, endDate: demoRange.end_date });
+    }
+  }
+  experimentService = createExperimentService({
+    queryAll,
+    queryOne,
+    runSQL,
+    write: withTransaction,
+    backtestService,
+    universeService: researchUniverseService,
+    autoStart: !databaseReadOnly && backgroundWork,
+    recoverOnStart: !databaseReadOnly && backgroundWork
+  });
+  if (!silent) console.log(`Database initialized: ${dbPath}`);
 }
 
-function saveDB() {
-  const data = db.export();
-  const buffer = Buffer.from(data);
-  fs.writeFileSync(dbPath, buffer);
+function getBacktestService() {
+  if (!backtestService) throw new Error('Database has not been initialized');
+  return backtestService;
 }
 
-function queryAll(sql, params = []) {
-  const stmt = db.prepare(sql);
-  if (params.length > 0) stmt.bind(params);
+function getPortfolioBacktestService() {
+  if (!portfolioBacktestService) throw new Error('Database has not been initialized');
+  return portfolioBacktestService;
+}
+
+function getExperimentService() {
+  if (!experimentService) throw new Error('Database has not been initialized');
+  return experimentService;
+}
+
+function getMarketDatasetService() {
+  if (!marketDatasetService) throw new Error('Database has not been initialized');
+  return marketDatasetService;
+}
+
+function getTiingoCacheService() {
+  if (!tiingoCacheService) throw new Error('Database has not been initialized');
+  return tiingoCacheService;
+}
+
+function getResearchUniverseService() {
+  if (!researchUniverseService) throw new Error('Database has not been initialized');
+  return researchUniverseService;
+}
+
+function attachMarketDataCatalog(catalogPath) {
+  if (!db) throw new Error('Database has not been initialized');
+  marketDataCatalog = db.attachReadOnlyCatalog(catalogPath);
+  return { ...marketDataCatalog };
+}
+
+function detachMarketDataCatalog() {
+  if (!db) return;
+  db.detachCatalog();
+  marketDataCatalog = null;
+}
+
+async function closeDatabase() {
+  if (!db) return;
+  await experimentService?.stop();
+  experimentService = null;
+  marketDatasetService = null;
+  marketDataProviderRegistry = null;
+  tiingoCacheService = null;
+  researchUniverseService = null;
+  marketDataCatalog = null;
+  db.close();
+  db = null;
+  backtestService = null;
+  portfolioBacktestService = null;
+  databaseReadOnly = false;
+}
+
+function pendingBuyReservation() {
+  return queryAll(`
+    SELECT quantity, price, side
+    FROM orders
+    WHERE portfolio_id = 1 AND status = 'pending' AND side = 'buy' AND price IS NOT NULL
+  `).reduce((sum, order) => {
+    const tradeValue = Number(order.quantity) * Number(order.price);
+    const fees = calculateFees(Number(order.quantity), Number(order.price), 'buy');
+    return sum + tradeValue + fees.totalFees;
+  }, 0);
+}
+
+function pendingSellReservation(symbol) {
+  return Number(queryOne(`
+    SELECT COALESCE(SUM(quantity), 0) AS quantity
+    FROM orders
+    WHERE portfolio_id = 1 AND status = 'pending' AND side = 'sell' AND symbol = ?
+  `, [symbol])?.quantity || 0);
+}
+
+function placementCapacityError(order, referencePrice) {
+  if (order.side === 'buy') {
+    const portfolio = queryOne('SELECT cash_balance FROM portfolios WHERE id = 1');
+    const fees = calculateFees(order.quantity, referencePrice, order.side);
+    const required = roundCurrency(order.quantity * referencePrice + fees.totalFees);
+    const available = roundCurrency(Number(portfolio.cash_balance) - pendingBuyReservation());
+    if (available + 0.00001 < required) {
+      return `Insufficient available cash: order requires $${required.toFixed(2)}, $${Math.max(0, available).toFixed(2)} is available`;
+    }
+    return null;
+  }
+
+  const position = queryOne(
+    'SELECT quantity FROM positions WHERE portfolio_id = 1 AND symbol = ?',
+    [order.symbol]
+  );
+  const available = Number(position?.quantity || 0) - pendingSellReservation(order.symbol);
+  if (available + 1e-10 < order.quantity) {
+    return `Insufficient available shares: order requires ${order.quantity}, ${Math.max(0, available)} is available`;
+  }
+  return null;
+}
+
+function executionCapacityError(order, executionPrice) {
+  const fees = calculateFees(order.quantity, executionPrice, order.side);
+  const tradeValue = order.quantity * executionPrice;
+
+  if (order.side === 'buy') {
+    const cash = Number(queryOne('SELECT cash_balance FROM portfolios WHERE id = 1').cash_balance);
+    const required = roundCurrency(tradeValue + fees.totalFees);
+    if (cash + 0.00001 < required) return 'Insufficient cash at execution';
+    return null;
+  }
+
+  const position = queryOne(
+    'SELECT quantity FROM positions WHERE portfolio_id = 1 AND symbol = ?',
+    [order.symbol]
+  );
+  if (Number(position?.quantity || 0) + 1e-10 < order.quantity) {
+    return 'Insufficient shares at execution';
+  }
+  if (roundCurrency(tradeValue - fees.totalFees) <= 0) {
+    return 'Trade proceeds do not cover fees';
+  }
+  return null;
+}
+
+function executeOrderInTransaction(order, executionPrice, timestamp) {
+  const price = Number(executionPrice);
+  if (!Number.isFinite(price) || price <= 0) throw new HttpError(400, 'A valid execution price is required');
+
+  const freshOrder = queryOne(
+    "SELECT * FROM orders WHERE id = ? AND portfolio_id = 1 AND status = 'pending'",
+    [order.id]
+  );
+  if (!freshOrder) throw new HttpError(409, 'Order is no longer pending');
+
+  const normalizedOrder = {
+    ...freshOrder,
+    quantity: Number(freshOrder.quantity),
+    price: freshOrder.price == null ? null : Number(freshOrder.price)
+  };
+  const capacityError = executionCapacityError(normalizedOrder, price);
+  if (capacityError) throw new HttpError(409, capacityError);
+
+  const tradeValue = normalizedOrder.quantity * price;
+  const fees = calculateFees(normalizedOrder.quantity, price, normalizedOrder.side);
+  const total = roundCurrency(normalizedOrder.side === 'buy'
+    ? tradeValue + fees.totalFees
+    : tradeValue - fees.totalFees);
+
+  if (normalizedOrder.side === 'buy') {
+    runSQL('UPDATE portfolios SET cash_balance = ROUND(cash_balance - ?, 2) WHERE id = 1', [total]);
+    const position = queryOne(
+      'SELECT * FROM positions WHERE portfolio_id = 1 AND symbol = ?',
+      [normalizedOrder.symbol]
+    );
+    if (position) {
+      const oldQuantity = Number(position.quantity);
+      const newQuantity = oldQuantity + normalizedOrder.quantity;
+      const newAverageCost = (
+        oldQuantity * Number(position.average_cost) + total
+      ) / newQuantity;
+      runSQL(
+        'UPDATE positions SET quantity = ?, average_cost = ? WHERE id = ?',
+        [newQuantity, newAverageCost, position.id]
+      );
+    } else {
+      runSQL(`
+        INSERT INTO positions (portfolio_id, symbol, quantity, average_cost, created_at)
+        VALUES (1, ?, ?, ?, ?)
+      `, [normalizedOrder.symbol, normalizedOrder.quantity, total / normalizedOrder.quantity, timestamp]);
+    }
+  } else {
+    const position = queryOne(
+      'SELECT * FROM positions WHERE portfolio_id = 1 AND symbol = ?',
+      [normalizedOrder.symbol]
+    );
+    const remaining = Number(position.quantity) - normalizedOrder.quantity;
+    runSQL('UPDATE portfolios SET cash_balance = ROUND(cash_balance + ?, 2) WHERE id = 1', [total]);
+    if (remaining <= 1e-10) {
+      runSQL('DELETE FROM positions WHERE id = ?', [position.id]);
+    } else {
+      runSQL('UPDATE positions SET quantity = ? WHERE id = ?', [remaining, position.id]);
+    }
+  }
+
+  runSQL(`
+    INSERT INTO transactions (
+      portfolio_id, symbol, side, quantity, price, fee, spread_cost, sec_fee, total, timestamp
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `, [
+    normalizedOrder.symbol,
+    normalizedOrder.side,
+    normalizedOrder.quantity,
+    price,
+    fees.commission,
+    fees.spreadCost,
+    fees.secFee,
+    total,
+    timestamp
+  ]);
+  const transactionId = lastInsertId();
+
+  runSQL(`
+    UPDATE orders
+    SET status = 'filled', execution_price = ?, filled_at = ?, cancelled_reason = NULL
+    WHERE id = ?
+  `, [price, timestamp, normalizedOrder.id]);
+
+  return {
+    order: serializeOrder(queryOne('SELECT * FROM orders WHERE id = ?', [normalizedOrder.id])),
+    transaction: serializeTransaction(queryOne('SELECT * FROM transactions WHERE id = ?', [transactionId]))
+  };
+}
+
+function executeTriggeredOrder(order, currentPrice) {
+  return withTransaction(() => {
+    const freshOrder = queryOne(
+      "SELECT * FROM orders WHERE id = ? AND portfolio_id = 1 AND status = 'pending'",
+      [order.id]
+    );
+    if (!freshOrder) return { skipped: true, reason: 'Order is no longer pending' };
+
+    const capacityError = executionCapacityError({
+      ...freshOrder,
+      quantity: Number(freshOrder.quantity)
+    }, currentPrice);
+
+    if (capacityError) {
+      runSQL(`
+        UPDATE orders
+        SET status = 'cancelled', cancelled_reason = ?
+        WHERE id = ?
+      `, [capacityError, freshOrder.id]);
+      return {
+        cancelled: true,
+        reason: capacityError,
+        order: serializeOrder(queryOne('SELECT * FROM orders WHERE id = ?', [freshOrder.id]))
+      };
+    }
+
+    return executeOrderInTransaction(freshOrder, currentPrice, getSimulationTimestamp());
+  });
+}
+
+function checkPendingOrders(symbol, currentPrice) {
+  const simulationTimestamp = getSimulationTimestamp();
+  const pendingOrders = queryAll(`
+    SELECT *
+    FROM orders
+    WHERE portfolio_id = 1
+      AND symbol = ?
+      AND status = 'pending'
+      AND datetime(created_at) <= datetime(?)
+    ORDER BY id ASC
+  `, [symbol, simulationTimestamp]);
+
   const results = [];
-  while (stmt.step()) results.push(stmt.getAsObject());
-  stmt.free();
+  for (const order of pendingOrders) {
+    const normalized = {
+      ...order,
+      quantity: Number(order.quantity),
+      price: Number(order.price)
+    };
+    if (shouldTriggerOrder(normalized, currentPrice)) {
+      try {
+        results.push(executeTriggeredOrder(normalized, currentPrice));
+      } catch (error) {
+        console.error(`Pending order ${order.id} execution failed:`, error.message);
+        results.push({ orderId: Number(order.id), error: error.message });
+      }
+    }
+  }
   return results;
 }
 
-function queryOne(sql, params = []) {
-  return queryAll(sql, params)[0] || null;
+function checkAllPendingOrders() {
+  const symbols = queryAll(`
+    SELECT DISTINCT symbol
+    FROM orders
+    WHERE portfolio_id = 1 AND status = 'pending'
+      AND datetime(created_at) <= datetime(?)
+  `, [getSimulationTimestamp()]);
+  const results = [];
+  for (const { symbol } of symbols) {
+    const currentPrice = getCurrentPrice(symbol);
+    if (currentPrice) results.push(...checkPendingOrders(symbol, currentPrice));
+  }
+  return results;
 }
 
-function runSQL(sql, params = []) {
-  db.run(sql, params);
-  saveDB();
-  return { changes: db.getRowsModified() };
-}
-
-// ============ Time Machine Helpers ============
 function advanceTime() {
   const { value, unit } = timeMachine.speed;
-  const ms = {
+  const milliseconds = {
     second: 1000,
     minute: 60 * 1000,
     hour: 60 * 60 * 1000,
@@ -178,713 +1038,1253 @@ function advanceTime() {
     week: 7 * 24 * 60 * 60 * 1000,
     month: 30 * 24 * 60 * 60 * 1000
   };
-  
-  const newTime = new Date(timeMachine.currentTime.getTime() + value * (ms[unit] || ms.day));
+  const next = new Date(timeMachine.currentTime.getTime() + value * milliseconds[unit]);
   const now = new Date();
-  
-  // Stop at present - don't go past current date
-  if (newTime > now) {
+  if (next >= now) {
     timeMachine.currentTime = now;
     timeMachine.isPaused = true;
-    console.log('Time machine reached present, pausing playback');
-  } else {
-    timeMachine.currentTime = newTime;
+    stopPlayback();
+    return;
   }
+  timeMachine.currentTime = next;
 }
 
 function startPlayback() {
-  if (timeMachine.intervalId) clearInterval(timeMachine.intervalId);
-  
+  stopPlayback();
   timeMachine.intervalId = setInterval(() => {
-    if (!timeMachine.isPaused && timeMachine.mode === 'historical') {
-      advanceTime();
-      // Check pending orders at new time
-      checkAllPendingOrders();
-    }
+    if (timeMachine.mode !== 'historical' || timeMachine.isPaused) return;
+    advanceTime();
+    checkAllPendingOrders();
   }, TICK_INTERVAL);
 }
 
 function stopPlayback() {
-  if (timeMachine.intervalId) {
-    clearInterval(timeMachine.intervalId);
-    timeMachine.intervalId = null;
-  }
+  if (timeMachine.intervalId) clearInterval(timeMachine.intervalId);
+  timeMachine.intervalId = null;
 }
 
-function getSimulationDate() {
-  if (timeMachine.mode === 'live') {
-    return new Date();
-  }
-  return timeMachine.currentTime;
-}
-
-function getSimulationDateString() {
-  return getSimulationDate().toISOString().split('T')[0];
-}
-
-// ============ Fee Calculation ============
-function calculateFees(quantity, price, side) {
-  const commission = Math.max(quantity * 0.01, 1.00);
-  const spreadCost = quantity * price * 0.0005;
-  const secFee = side === 'sell' ? quantity * price * 0.0000278 : 0;
-  const totalFees = commission + spreadCost + secFee;
-  
-  return {
-    commission: parseFloat(commission.toFixed(2)),
-    spreadCost: parseFloat(spreadCost.toFixed(2)),
-    secFee: parseFloat(secFee.toFixed(4)),
-    totalFees: parseFloat(totalFees.toFixed(2))
-  };
-}
-
-// ============ Order Execution ============
-function executeOrder(order, currentPrice) {
-  const price = currentPrice || order.price;
-  const tradeValue = order.quantity * price;
-  const fees = calculateFees(order.quantity, price, order.side);
-  const totalCost = order.side === 'buy' 
-    ? tradeValue + fees.totalFees 
-    : tradeValue - fees.totalFees;
-
-  const portfolio = queryOne('SELECT * FROM portfolios WHERE id = 1');
-  
-  if (order.side === 'buy') {
-    if (portfolio.cash_balance < totalCost) {
-      return { success: false, error: 'Insufficient cash' };
-    }
-    
-    runSQL('UPDATE portfolios SET cash_balance = cash_balance - ? WHERE id = 1', [totalCost]);
-    
-    const existingPosition = queryOne(
-      'SELECT * FROM positions WHERE portfolio_id = 1 AND symbol = ?',
-      [order.symbol]
-    );
-    
-    if (existingPosition) {
-      const newQuantity = existingPosition.quantity + order.quantity;
-      const newAvgCost = ((existingPosition.quantity * existingPosition.average_cost) + tradeValue) / newQuantity;
-      runSQL('UPDATE positions SET quantity = ?, average_cost = ? WHERE id = ?', [newQuantity, newAvgCost, existingPosition.id]);
-    } else {
-      runSQL('INSERT INTO positions (portfolio_id, symbol, quantity, average_cost) VALUES (1, ?, ?, ?)', [order.symbol, order.quantity, price]);
-    }
-  } else {
-    const position = queryOne('SELECT * FROM positions WHERE portfolio_id = 1 AND symbol = ?', [order.symbol]);
-    
-    if (!position || position.quantity < order.quantity) {
-      return { success: false, error: 'Insufficient shares' };
-    }
-    
-    runSQL('UPDATE portfolios SET cash_balance = cash_balance + ? WHERE id = 1', [totalCost]);
-    
-    const newQuantity = position.quantity - order.quantity;
-    if (newQuantity <= 0) {
-      runSQL('DELETE FROM positions WHERE id = ?', [position.id]);
-    } else {
-      runSQL('UPDATE positions SET quantity = ? WHERE id = ?', [newQuantity, position.id]);
-    }
-  }
-  
-  runSQL(`
-    INSERT INTO transactions (portfolio_id, symbol, side, quantity, price, fee, spread_cost, sec_fee, total)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
-  `, [order.symbol, order.side, order.quantity, price, fees.commission, fees.spreadCost, fees.secFee, totalCost]);
-  
-  runSQL("UPDATE orders SET status = 'filled', filled_at = datetime('now') WHERE id = ?", [order.id]);
-  
-  return { 
-    success: true, 
-    transaction: { symbol: order.symbol, side: order.side, quantity: order.quantity, price, fees, total: totalCost }
-  };
-}
-
-function checkPendingOrders(symbol, currentPrice) {
-  const pendingOrders = queryAll("SELECT * FROM orders WHERE symbol = ? AND status = 'pending'", [symbol]);
-  
-  for (const order of pendingOrders) {
-    let shouldExecute = false;
-    
-    if (order.type === 'limit') {
-      if (order.side === 'buy' && currentPrice <= order.price) shouldExecute = true;
-      else if (order.side === 'sell' && currentPrice >= order.price) shouldExecute = true;
-    } else if (order.type === 'stop') {
-      if (order.side === 'sell' && currentPrice <= order.price) shouldExecute = true;
-    }
-    
-    if (shouldExecute) executeOrder(order, currentPrice);
-  }
-}
-
-function checkAllPendingOrders() {
-  const pendingOrders = queryAll("SELECT DISTINCT symbol FROM orders WHERE status = 'pending'");
-  for (const row of pendingOrders) {
-    const price = getHistoricalPrice(row.symbol);
-    if (price) checkPendingOrders(row.symbol, price);
-  }
-}
-
-// ============ Price Helpers ============
-function getHistoricalPrice(symbol) {
-  const simDate = getSimulationDateString();
-  const cached = queryOne(`
-    SELECT close FROM price_cache 
-    WHERE symbol = ? AND date <= ? 
-    ORDER BY date DESC LIMIT 1
-  `, [symbol, simDate]);
-  return cached?.close || null;
-}
-
-// ============ Yahoo Finance (Canada Stocks) ============
-async function fetchYahooQuote(symbol) {
+app.get('/api/portfolio', (req, res, next) => {
   try {
-    // Yahoo Finance API for Canadian stocks (append .TO for TSX)
-    const yahooSymbol = symbol.endsWith('.TO') || symbol.endsWith('.TSXV') ? symbol : `${symbol}.TO`;
-    const response = await fetch(`https://query1.finance.yahoo.com/v8/finance/chart/${yahooSymbol}?interval=1d&range=1d`);
-    
-    if (!response.ok) return null;
-    
-    const data = await response.json();
-    const result = data.chart?.result?.[0];
-    if (!result) return null;
-    
-    const meta = result.meta;
-    const quote = result.indicators?.quote?.[0];
-    const lastIdx = quote.close?.length - 1;
-    
-    return {
-      symbol: symbol,
-      price: meta.regularMarketPrice || quote.close?.[lastIdx],
-      high: quote.high?.[lastIdx],
-      low: quote.low?.[lastIdx],
-      open: quote.open?.[lastIdx],
-      prevClose: meta.previousClose,
-      source: 'yahoo'
-    };
-  } catch (err) {
-    console.error('Yahoo Finance error:', err.message);
-    return null;
-  }
-}
-
-// ============ API Routes ============
-
-// GET /api/portfolio
-app.get('/api/portfolio', (req, res) => {
-  try {
-    const portfolio = queryOne('SELECT * FROM portfolios WHERE id = 1');
-    const positions = queryAll('SELECT * FROM positions WHERE portfolio_id = 1');
-    res.json({ cash_balance: portfolio.cash_balance, positions, created_at: portfolio.created_at, reset_at: portfolio.reset_at });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.json(getPortfolioSnapshot());
+  } catch (error) {
+    next(error);
   }
 });
 
-// POST /api/portfolio/reset
-app.post('/api/portfolio/reset', (req, res) => {
+app.post('/api/portfolio/reset', (req, res, next) => {
   try {
-    runSQL('DELETE FROM positions WHERE portfolio_id = 1');
-    runSQL('DELETE FROM orders WHERE portfolio_id = 1');
-    runSQL('DELETE FROM transactions WHERE portfolio_id = 1');
-    runSQL("UPDATE portfolios SET cash_balance = 10000, reset_at = datetime('now') WHERE id = 1");
-    res.json({ message: 'Portfolio reset to $10,000', cash_balance: 10000, positions: [] });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    const portfolio = withTransaction(() => {
+      runSQL('DELETE FROM positions WHERE portfolio_id = 1');
+      runSQL('DELETE FROM orders WHERE portfolio_id = 1');
+      runSQL('DELETE FROM transactions WHERE portfolio_id = 1');
+      runSQL(
+        'UPDATE portfolios SET cash_balance = 10000, reset_at = ? WHERE id = 1',
+        [getSimulationTimestamp()]
+      );
+      return getPortfolioSnapshot();
+    });
+    res.json({
+      message: 'Portfolio reset to $10,000',
+      ...portfolio,
+      portfolio,
+      orders: [],
+      transactions: []
+    });
+  } catch (error) {
+    next(error);
   }
 });
 
-// ============ Time Machine API ============
-
-// GET /api/timemachine/status
 app.get('/api/timemachine/status', (req, res) => {
-  res.json({
-    mode: timeMachine.mode,
-    currentTime: timeMachine.mode === 'live' ? new Date().toISOString() : timeMachine.currentTime.toISOString(),
-    isPaused: timeMachine.isPaused,
-    speed: timeMachine.speed
-  });
+  res.json(getTimeMachineStatus());
 });
 
-// POST /api/timemachine/set
-app.post('/api/timemachine/set', (req, res) => {
-  const { mode, datetime } = req.body;
-  
-  if (mode === 'live') {
-    timeMachine.mode = 'live';
-    timeMachine.isPaused = true;
-    stopPlayback();
-  } else if (mode === 'historical' && datetime) {
-    timeMachine.mode = 'historical';
-    timeMachine.currentTime = new Date(datetime);
-    timeMachine.isPaused = true;
-  } else {
-    return res.status(400).json({ error: 'Invalid parameters' });
+app.post('/api/timemachine/set', (req, res, next) => {
+  try {
+    const { mode, datetime } = req.body || {};
+    if (mode === 'live') {
+      stopPlayback();
+      timeMachine.mode = 'live';
+      timeMachine.currentTime = new Date();
+      timeMachine.isPaused = true;
+    } else if (mode === 'historical') {
+      const parsed = new Date(datetime);
+      if (!datetime || !Number.isFinite(parsed.getTime())) {
+        throw new HttpError(400, 'A valid datetime is required for historical mode');
+      }
+      if (parsed > new Date()) throw new HttpError(400, 'Historical datetime cannot be in the future');
+      stopPlayback();
+      timeMachine.mode = 'historical';
+      timeMachine.currentTime = parsed;
+      timeMachine.isPaused = true;
+    } else {
+      throw new HttpError(400, 'Mode must be "live" or "historical"');
+    }
+    res.json(getTimeMachineStatus());
+  } catch (error) {
+    next(error);
   }
-  
-  res.json({ 
-    mode: timeMachine.mode, 
-    currentTime: timeMachine.currentTime.toISOString(),
-    isPaused: timeMachine.isPaused 
-  });
 });
 
-// POST /api/timemachine/speed
-app.post('/api/timemachine/speed', (req, res) => {
-  const { value, unit } = req.body;
-  
-  if (!value || value < 1) return res.status(400).json({ error: 'Invalid speed value' });
-  if (!['second', 'minute', 'hour', 'day', 'week', 'month'].includes(unit)) {
-    return res.status(400).json({ error: 'Invalid speed unit' });
+app.post('/api/timemachine/speed', (req, res, next) => {
+  try {
+    const value = Number(req.body?.value);
+    const unit = req.body?.unit;
+    if (!Number.isInteger(value) || value < 1 || value > 10_000) {
+      throw new HttpError(400, 'Speed value must be an integer from 1 to 10000');
+    }
+    if (!['second', 'minute', 'hour', 'day', 'week', 'month'].includes(unit)) {
+      throw new HttpError(400, 'Invalid speed unit');
+    }
+    timeMachine.speed = { value, unit };
+    res.json(getTimeMachineStatus());
+  } catch (error) {
+    next(error);
   }
-  
-  timeMachine.speed = { value: parseInt(value), unit };
-  res.json({ speed: timeMachine.speed });
 });
 
-// POST /api/timemachine/pause
 app.post('/api/timemachine/pause', (req, res) => {
   timeMachine.isPaused = true;
-  res.json({ isPaused: true });
+  stopPlayback();
+  res.json(getTimeMachineStatus());
 });
 
-// POST /api/timemachine/resume
 app.post('/api/timemachine/resume', (req, res) => {
   if (timeMachine.mode === 'historical') {
     timeMachine.isPaused = false;
     startPlayback();
   }
-  res.json({ isPaused: timeMachine.isPaused });
+  res.json(getTimeMachineStatus());
 });
 
-// POST /api/timemachine/tick - Manual tick for testing
 app.post('/api/timemachine/tick', (req, res) => {
+  let executions = [];
   if (timeMachine.mode === 'historical') {
     advanceTime();
-    checkAllPendingOrders();
+    executions = checkAllPendingOrders();
   }
-  res.json({ currentTime: timeMachine.currentTime.toISOString() });
+  res.json({ ...getTimeMachineStatus(), executions });
 });
 
-// ============ Stock API ============
+function localSearchResults(query) {
+  const normalized = query.toUpperCase();
+  const results = LOCAL_STOCKS
+    .filter(stock => stock.symbol.includes(normalized) || stock.name.toUpperCase().includes(normalized))
+    .map(({ symbol, name, exchange }) => ({ symbol, name, exchange, source: 'DEMO' }));
 
-// GET /api/stocks/search
+  const cachedSymbols = queryAll(`
+    SELECT symbol,
+      CASE WHEN SUM(CASE WHEN source != 'DEMO' THEN 1 ELSE 0 END) > 0 THEN 'cached' ELSE 'DEMO' END AS source
+    FROM price_cache
+    GROUP BY symbol
+    ORDER BY symbol
+  `);
+  for (const item of cachedSymbols) {
+    if (!String(item.symbol).includes(normalized)) continue;
+    if (results.some(result => result.symbol === item.symbol)) continue;
+    results.push({
+      symbol: item.symbol,
+      name: `${item.symbol} (cached market data)`,
+      exchange: 'Cached',
+      source: item.source
+    });
+  }
+  const tiingoSymbols = queryAll('SELECT DISTINCT symbol FROM tiingo_cache_bars ORDER BY symbol');
+  for (const item of tiingoSymbols) {
+    if (!String(item.symbol).includes(normalized)) continue;
+    const existing = results.find(result => result.symbol === item.symbol);
+    if (existing) {
+      existing.source = 'tiingo-cache';
+      existing.name = `${item.symbol} (Tiingo local cache)`;
+      existing.exchange = 'Cached';
+      continue;
+    }
+    results.push({ symbol: item.symbol, name: `${item.symbol} (Tiingo local cache)`, exchange: 'Cached', source: 'tiingo-cache' });
+  }
+  return results.slice(0, 15);
+}
+
 app.get('/api/stocks/search', async (req, res) => {
-  const { q } = req.query;
-  if (!q || q.length < 1) return res.json({ results: [] });
+  const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+  if (!query) return res.json({ results: [], source: 'local' });
+  if (query.length > 64) return res.status(400).json({ error: 'Search query is too long' });
 
-  try {
-    const response = await fetch(
-      `https://api.tiingo.com/tiingo/utilities/search?query=${encodeURIComponent(q)}&limit=15`,
-      { headers: { 'Authorization': `Token ${TIINGO_API_KEY}` } }
-    );
-
-    if (!response.ok) {
-      if (response.status === 429) {
-        // Rate limited - return empty results with a hint
-        return res.json({ 
-          results: [], 
-          rateLimited: true,
-          hint: 'API rate limited. Try again in a few minutes, or enter ticker directly (e.g., AAPL, MSFT).'
-        });
-      }
-      throw new Error(`Tiingo API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-    const results = data.map(item => ({
-      symbol: item.ticker,
-      name: item.name,
-      exchange: item.exchangeCode
-    }));
-
-    res.json({ results });
-  } catch (err) {
-    console.error('Ticker search error:', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// GET /api/stocks/:symbol/history - DB ONLY (no cloud API calls)
-app.get('/api/stocks/:symbol/history', (req, res) => {
-  const { symbol } = req.params;
-  const { from, to } = req.query;
-
-  try {
-    // Always use query params or today - fetch full range regardless of simulation mode
-    // Client will truncate display based on simulation time
-    const endDate = to || new Date().toISOString().split('T')[0];
-    const startDate = from || new Date(Date.now() - 365 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-
-    // Query DB only - deduplicate by date using GROUP BY
-    // Prefer yfinance-bulk over tiingo over other sources
-    const cached = queryAll(`
-      SELECT 
-        date,
-        MAX(open) as open,
-        MAX(high) as high,
-        MAX(low) as low,
-        MAX(close) as close,
-        MAX(volume) as volume
-      FROM price_cache 
-      WHERE symbol = ? AND date >= ? AND date <= ?
-      GROUP BY date
-      ORDER BY date ASC
-    `, [symbol.toUpperCase(), startDate, endDate]);
-
-    if (cached.length === 0) {
-      return res.status(404).json({ 
-        error: `No data cached for ${symbol}. Run bulk_download.py or wait for scheduled update.`,
-        hint: 'Data is fetched hourly by the server scheduler.'
-      });
-    }
-
-    res.json({
-      symbol: symbol.toUpperCase(),
-      data: cached.map(row => ({
-        date: row.date.split('T')[0],
-        open: row.open,
-        high: row.high,
-        low: row.low,
-        close: row.close,
-        volume: row.volume
-      })),
-      source: 'db',
-      cachedDays: cached.length,
-      dateRange: {
-        start: cached[0].date.split('T')[0],
-        end: cached[cached.length - 1].date.split('T')[0]
-      },
-      truncated: timeMachine.mode === 'historical'
-    });
-  } catch (err) {
-    console.error('History fetch error:', err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// GET /api/stocks/:symbol/quote - DB ONLY (no cloud API calls)
-app.get('/api/stocks/:symbol/quote', (req, res) => {
-  const { symbol } = req.params;
-  const symbolUpper = symbol.toUpperCase();
-  
-  // Determine which date to query
-  const queryDate = timeMachine.mode === 'historical' 
-    ? getSimulationDateString() 
-    : new Date().toISOString().split('T')[0];
-  
-  // Always query DB - no cloud API calls from request handlers
-  const cached = queryOne(`
-    SELECT * FROM price_cache 
-    WHERE symbol = ? AND date <= ? 
-    ORDER BY date DESC LIMIT 1
-  `, [symbolUpper, queryDate]);
-  
-  if (cached) {
-    return res.json({
-      symbol: symbolUpper,
-      price: cached.close,
-      high: cached.high,
-      low: cached.low,
-      open: cached.open,
-      date: cached.date.split('T')[0],
-      timestamp: timeMachine.mode === 'historical' 
-        ? timeMachine.currentTime.toISOString() 
-        : new Date().toISOString(),
-      source: timeMachine.mode === 'historical' ? 'historical' : 'db',
-      mode: timeMachine.mode
-    });
-  }
-  
-  res.status(404).json({ 
-    error: `No data cached for ${symbolUpper}`,
-    hint: 'Run bulk_download.py or wait for scheduled update.'
+  const localResults = localSearchResults(query);
+  return res.json({
+    results: localResults,
+    source: 'local-only',
+    demo: localResults.some(result => result.source === 'DEMO'),
+    hint: 'Ticker search is local-only so it never consumes Tiingo quota. Sync a symbol explicitly from Datasets.'
   });
 });
 
-// ============ Orders API ============
-
-// GET /api/orders
-app.get('/api/orders', (req, res) => {
+app.get('/api/stocks/:symbol/history', (req, res, next) => {
   try {
-    const { status } = req.query;
-    let sql = 'SELECT * FROM orders WHERE portfolio_id = 1';
-    const params = [];
-    if (status) { sql += ' AND status = ?'; params.push(status); }
-    sql += ' ORDER BY created_at DESC';
-    res.json({ orders: queryAll(sql, params) });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    const symbol = normalizeSymbol(req.params.symbol);
+    if (!symbol) throw new HttpError(400, 'Invalid ticker symbol');
+
+    const simulationEnd = getSimulationDateString();
+    const requestedTo = req.query.to == null ? simulationEnd : String(req.query.to);
+    const requestedFrom = req.query.from == null ? null : String(req.query.from);
+    if (!isValidIsoDate(requestedTo) || (requestedFrom && !isValidIsoDate(requestedFrom))) {
+      throw new HttpError(400, 'Dates must use YYYY-MM-DD format');
+    }
+
+    const endDate = requestedTo > simulationEnd ? simulationEnd : requestedTo;
+    const startDate = requestedFrom || addDays(endDate, -365);
+    if (startDate > endDate) throw new HttpError(400, 'The from date must not be after the to date');
+
+    const rows = preferredHistoryRows(symbol, startDate, endDate);
+    if (rows.length === 0) {
+      throw new HttpError(404, `No market data is available for ${symbol} in that date range`);
+    }
+
+    const sources = [...new Set(rows.map(row => row.source))];
+    res.json({
+      symbol,
+      data: rows.map(row => ({
+        date: row.trading_date,
+        timestamp: row.timestamp,
+        timeframe: row.timeframe,
+        open: Number(row.open),
+        high: Number(row.high),
+        low: Number(row.low),
+        close: Number(row.close),
+        volume: Number(row.volume),
+        source: row.source,
+        provenance: parseProvenance(row.provenance)
+      })),
+      source: sources.length === 1 ? sources[0] : 'mixed',
+      demo: sources.length === 1 && sources[0] === 'DEMO',
+      cachedDays: rows.length,
+      dateRange: { start: rows[0].trading_date, end: rows[rows.length - 1].trading_date },
+      truncated: requestedTo > simulationEnd || timeMachine.mode === 'historical',
+      mode: timeMachine.mode
+    });
+  } catch (error) {
+    next(error);
   }
 });
 
-// POST /api/orders
-app.post('/api/orders', async (req, res) => {
+app.get('/api/stocks/:symbol/quote', (req, res, next) => {
   try {
-    const { symbol, side, type, quantity, price } = req.body;
-    
-    if (!symbol || !side || !type || !quantity) {
-      return res.status(400).json({ error: 'Missing required fields: symbol, side, type, quantity' });
+    const symbol = normalizeSymbol(req.params.symbol);
+    if (!symbol) throw new HttpError(400, 'Invalid ticker symbol');
+    const rows = preferredPriceRows(symbol, getSimulationDateString(), 2);
+    if (rows.length === 0) throw new HttpError(404, `No market data is available for ${symbol}`);
+
+    const current = rows[0];
+    const previous = rows[1];
+    const price = Number(current.close);
+    const prevClose = previous ? Number(previous.close) : null;
+    const change = prevClose == null ? null : roundPrice(price - prevClose);
+    const changePercent = prevClose ? roundPrice(((price - prevClose) / prevClose) * 100) : null;
+
+    res.json({
+      symbol,
+      price,
+      high: Number(current.high),
+      low: Number(current.low),
+      open: Number(current.open),
+      prevClose,
+      change,
+      changePercent,
+      date: current.trading_date,
+      timestamp: getSimulationTimestamp(),
+      source: current.source,
+      demo: current.source === 'DEMO',
+      mode: timeMachine.mode
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/orders', (req, res, next) => {
+  try {
+    const status = req.query.status;
+    if (status != null && !['pending', 'filled', 'cancelled'].includes(status)) {
+      throw new HttpError(400, 'Invalid order status');
     }
-    if (!['buy', 'sell'].includes(side)) return res.status(400).json({ error: 'Side must be "buy" or "sell"' });
-    if (!['market', 'limit', 'stop'].includes(type)) return res.status(400).json({ error: 'Type must be "market", "limit", or "stop"' });
-    if (quantity <= 0) return res.status(400).json({ error: 'Quantity must be positive' });
-    if ((type === 'limit' || type === 'stop') && (!price || price <= 0)) {
-      return res.status(400).json({ error: 'Price required for limit/stop orders' });
+    const orders = status
+      ? queryAll(
+        'SELECT * FROM orders WHERE portfolio_id = 1 AND status = ? ORDER BY id DESC',
+        [status]
+      )
+      : queryAll('SELECT * FROM orders WHERE portfolio_id = 1 ORDER BY id DESC');
+    res.json({ orders: orders.map(serializeOrder) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/orders', (req, res, next) => {
+  try {
+    const validation = validateOrderInput(req.body || {});
+    if (!validation.ok) throw new HttpError(400, validation.error);
+    const requestedOrder = validation.value;
+    const currentPrice = getCurrentPrice(requestedOrder.symbol);
+    if (!currentPrice) {
+      throw new HttpError(400, `A valid quote is required before trading ${requestedOrder.symbol}`);
     }
-    
-    const symbolUpper = symbol.toUpperCase();
-    
-    if (type === 'market') {
-      // Get current price based on mode
-      let currentPrice = null;
-      
-      if (timeMachine.mode === 'historical') {
-        currentPrice = getHistoricalPrice(symbolUpper);
+
+    const referencePrice = requestedOrder.type === 'market'
+      ? currentPrice
+      : requestedOrder.price;
+    const capacityError = placementCapacityError(requestedOrder, referencePrice);
+    if (capacityError) throw new HttpError(409, capacityError);
+
+    const timestamp = getSimulationTimestamp();
+    const result = withTransaction(() => {
+      runSQL(`
+        INSERT INTO orders (
+          portfolio_id, symbol, side, type, quantity, price, status, created_at
+        ) VALUES (1, ?, ?, ?, ?, ?, 'pending', ?)
+      `, [
+        requestedOrder.symbol,
+        requestedOrder.side,
+        requestedOrder.type,
+        requestedOrder.quantity,
+        requestedOrder.type === 'market' ? currentPrice : requestedOrder.price,
+        timestamp
+      ]);
+      const orderId = lastInsertId();
+      let order = queryOne('SELECT * FROM orders WHERE id = ?', [orderId]);
+      let transaction = null;
+
+      const executesNow = requestedOrder.type === 'market'
+        || shouldTriggerOrder({ ...order, quantity: Number(order.quantity), price: Number(order.price) }, currentPrice);
+      if (executesNow) {
+        const execution = executeOrderInTransaction(order, currentPrice, timestamp);
+        order = execution.order;
+        transaction = execution.transaction;
       } else {
-        const cached = quoteCache.get(symbolUpper);
-        if (cached) {
-          currentPrice = cached.data.price;
-        } else if (FINNHUB_API_KEY) {
-          try {
-            const response = await fetch(`https://finnhub.io/api/v1/quote?symbol=${symbolUpper}&token=${FINNHUB_API_KEY}`);
-            if (response.ok) {
-              const data = await response.json();
-              if (data.c) currentPrice = data.c;
-            }
-          } catch (err) { console.error('Finnhub fetch error:', err.message); }
-        }
-        
-        if (!currentPrice) {
-          const latest = queryOne(`SELECT close FROM price_cache WHERE symbol = ? ORDER BY date DESC LIMIT 1`, [symbolUpper]);
-          if (latest) currentPrice = latest.close;
-        }
+        order = serializeOrder(order);
       }
-      
-      if (!currentPrice) return res.status(400).json({ error: 'Cannot get current price for market order' });
-      
-      runSQL(`INSERT INTO orders (portfolio_id, symbol, side, type, quantity, price, status) VALUES (1, ?, ?, ?, ?, ?, 'filled')`, [symbolUpper, side, type, quantity, currentPrice]);
-      const orderId = db.exec('SELECT last_insert_rowid()')[0].values[0][0];
-      
-      const order = { id: orderId, symbol: symbolUpper, side, type, quantity, price: currentPrice };
-      const execution = executeOrder(order, currentPrice);
-      
-      if (!execution.success) {
-        runSQL("UPDATE orders SET status = 'cancelled' WHERE id = ?", [orderId]);
-        return res.status(400).json({ error: execution.error });
-      }
-      
-      res.json({ success: true, order: { id: orderId, symbol: symbolUpper, side, type, quantity, price: currentPrice, status: 'filled' }, transaction: execution.transaction });
-    } else {
-      // Limit or Stop order
-      runSQL(`INSERT INTO orders (portfolio_id, symbol, side, type, quantity, price, status) VALUES (1, ?, ?, ?, ?, ?, 'pending')`, [symbolUpper, side, type, quantity, price]);
-      const orderId = db.exec('SELECT last_insert_rowid()')[0].values[0][0];
-      res.json({ success: true, order: { id: orderId, symbol: symbolUpper, side, type, quantity, price, status: 'pending' } });
+
+      return { order, transaction, portfolio: getPortfolioSnapshot() };
+    });
+
+    res.status(result.transaction ? 200 : 201).json({ success: true, ...result });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/orders/calculate-fees', (req, res, next) => {
+  try {
+    const quantity = Number(req.body?.quantity);
+    const price = Number(req.body?.price);
+    const side = req.body?.side;
+    if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(price) || price <= 0) {
+      throw new HttpError(400, 'Quantity and price must be positive numbers');
     }
-  } catch (err) {
-    console.error('Order error:', err);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// DELETE /api/orders/:id
-app.delete('/api/orders/:id', (req, res) => {
-  try {
-    const { id } = req.params;
-    const order = queryOne('SELECT * FROM orders WHERE id = ? AND portfolio_id = 1', [id]);
-    if (!order) return res.status(404).json({ error: 'Order not found' });
-    if (order.status !== 'pending') return res.status(400).json({ error: 'Can only cancel pending orders' });
-    runSQL("UPDATE orders SET status = 'cancelled' WHERE id = ?", [id]);
-    res.json({ success: true, message: 'Order cancelled' });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// GET /api/transactions
-app.get('/api/transactions', (req, res) => {
-  try {
-    res.json({ transactions: queryAll('SELECT * FROM transactions WHERE portfolio_id = 1 ORDER BY timestamp DESC LIMIT 50') });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// POST /api/orders/calculate-fees
-app.post('/api/orders/calculate-fees', (req, res) => {
-  try {
-    const { quantity, price, side } = req.body;
-    if (!quantity || !price || !side) return res.status(400).json({ error: 'Missing required fields: quantity, price, side' });
+    if (!['buy', 'sell'].includes(side)) throw new HttpError(400, 'Side must be "buy" or "sell"');
     const fees = calculateFees(quantity, price, side);
-    const tradeValue = quantity * price;
-    const total = side === 'buy' ? tradeValue + fees.totalFees : tradeValue - fees.totalFees;
-    res.json({ tradeValue: parseFloat(tradeValue.toFixed(2)), fees, total: parseFloat(total.toFixed(2)) });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    const tradeValue = roundCurrency(quantity * price);
+    const total = roundCurrency(side === 'buy'
+      ? tradeValue + fees.totalFees
+      : tradeValue - fees.totalFees);
+    res.json({ tradeValue, fees, total });
+  } catch (error) {
+    next(error);
   }
 });
 
-// Health check
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+app.delete('/api/orders/:id', (req, res, next) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new HttpError(400, 'Invalid order id');
+    const result = withTransaction(() => {
+      const order = queryOne('SELECT * FROM orders WHERE id = ? AND portfolio_id = 1', [id]);
+      if (!order) throw new HttpError(404, 'Order not found');
+      if (order.status !== 'pending') throw new HttpError(409, 'Only pending orders can be cancelled');
+      runSQL(`
+        UPDATE orders SET status = 'cancelled', cancelled_reason = 'Cancelled by user'
+        WHERE id = ?
+      `, [id]);
+      return {
+        order: serializeOrder(queryOne('SELECT * FROM orders WHERE id = ?', [id])),
+        portfolio: getPortfolioSnapshot()
+      };
+    });
+    res.json({ success: true, ...result });
+  } catch (error) {
+    next(error);
+  }
 });
 
-// ============ Scheduled Data Updates ============
-// Fetch fresh data from Tiingo and update DB (runs hourly)
+app.get('/api/transactions', (req, res, next) => {
+  try {
+    const limit = req.query.limit == null ? 100 : Number(req.query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new HttpError(400, 'Limit must be an integer from 1 to 500');
+    }
+    const transactions = queryAll(
+      'SELECT * FROM transactions WHERE portfolio_id = 1 ORDER BY id DESC LIMIT ?',
+      [limit]
+    ).map(serializeTransaction);
+    res.json({ transactions });
+  } catch (error) {
+    next(error);
+  }
+});
 
-// Track rate limit state
-let isRateLimited = false;
-let rateLimitResetTime = null;
+app.post('/api/strategies/validate', (req, res, next) => {
+  try {
+    const result = getBacktestService().validateSource(req.body?.source);
+    res.json({
+      contract: 'StrategyCompilationResponse',
+      version: 1,
+      data: { compilation: result }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/strategies', (req, res, next) => {
+  try {
+    const result = getBacktestService().createStrategyVersion({ source: req.body?.source });
+    res.status(result.created ? 201 : 200).json({
+      contract: 'StrategyVersionResponse',
+      version: 1,
+      data: result
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/strategies', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'StrategyListResponse',
+      version: 1,
+      data: { strategies: getBacktestService().listStrategies() }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/strategies/:id/versions/:version', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'StrategyVersionResponse',
+      version: 1,
+      data: {
+        strategy: getBacktestService().getStrategyVersion(
+          String(req.params.id),
+          Number(req.params.version)
+        )
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/strategies/:id/versions/:version/backtests', (req, res, next) => {
+  try {
+    const run = getBacktestService().runSavedStrategy({
+      ...req.body,
+      strategyId: String(req.params.id),
+      strategyVersion: Number(req.params.version)
+    });
+    res.status(201).json({
+      contract: 'BacktestRunResponse',
+      version: 2,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/strategies/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'StrategyResponse',
+      version: 1,
+      data: { strategy: getBacktestService().getStrategy(String(req.params.id)) }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/strategy-language/capabilities', (req, res) => {
+  res.json({
+    contract: 'TradingDslCapabilityResponse',
+    version: 1,
+    data: { capabilities: capabilityManifest() }
+  });
+});
+
+app.get('/api/market-data/providers', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'MarketDataProviderCapabilityResponse',
+      version: 1,
+      data: { capabilities: getMarketDatasetService().capabilities() }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get(['/api/tiingo/status', '/api/tiingo/cache/status'], (req, res, next) => {
+  try {
+    res.json({ contract: 'TiingoStatusResponse', version: 1, data: { status: getTiingoCacheService().cacheStatus() } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/tiingo/budget/status', (req, res, next) => {
+  try {
+    res.json({ contract: 'TiingoBudgetStatusResponse', version: 1, data: { budget: getTiingoCacheService().budgetStatus() } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/tiingo/cache/symbols', (req, res, next) => {
+  try {
+    const status = getTiingoCacheService().cacheStatus();
+    res.json({ contract: 'TiingoCachedSymbolListResponse', version: 1, data: { symbols: status.cachedSymbols, lastCompletedSession: status.lastCompletedSession } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/tiingo/estimate', (req, res, next) => {
+  try {
+    const estimate = getTiingoCacheService().estimate(req.body || {});
+    res.json({ contract: 'TiingoIngestionEstimateResponse', version: 1, data: { estimate } });
+  } catch (error) { next(error); }
+});
+
+async function syncTiingo(req, res, next, forcedMode = null) {
+  try {
+    const input = { ...(req.body || {}), ...(forcedMode ? { cacheMode: forcedMode } : {}) };
+    const estimate = getTiingoCacheService().estimate(input);
+    const result = await getMarketDatasetService().syncTiingoDataset(input);
+    res.status(result.dataset ? 201 : 422).json({
+      contract: 'TiingoDatasetSyncResponse',
+      version: 1,
+      data: { estimate, ...result }
+    });
+  } catch (error) { next(error); }
+}
+
+app.post('/api/tiingo/sync', (req, res, next) => syncTiingo(req, res, next));
+app.post('/api/tiingo/ingest/cache-first', (req, res, next) => syncTiingo(req, res, next, 'cache-first'));
+app.post('/api/tiingo/refresh-tail', (req, res, next) => syncTiingo(req, res, next, 'refresh-tail'));
+app.post('/api/tiingo/force-revalidate', (req, res, next) => syncTiingo(req, res, next, 'force-revalidate'));
+
+app.post('/api/tiingo/cache/verify', (req, res, next) => {
+  try {
+    const verification = getTiingoCacheService().verifyCache(req.body?.symbol || null);
+    res.json({ contract: 'TiingoCacheVerificationResponse', version: 1, data: { verification } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/tiingo/acquisition-report', (req, res, next) => {
+  try {
+    const report = getTiingoCacheService().acquisitionReport({ limit: req.query.limit });
+    res.json({ contract: 'TiingoAcquisitionReportResponse', version: 1, data: { report } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/preview', async (req, res, next) => {
+  try {
+    const providerId = String(req.body?.providerId || '');
+    const preview = await getMarketDatasetService().previewDataset(providerId, req.body);
+    res.json({ contract: 'MarketDatasetPreviewResponse', version: 1, data: { preview } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/import', (req, res, next) => {
+  try {
+    const dataset = getMarketDatasetService().persistPreview(String(req.body?.previewId || ''), { name: req.body?.name || null });
+    res.status(201).json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets', (req, res, next) => {
+  try {
+    const datasets = getMarketDatasetService().listDatasets({
+      limit: req.query.limit,
+      providerKind: req.query.providerKind || null,
+      symbol: req.query.symbol || null,
+      timeframe: req.query.timeframe || null
+    });
+    res.json({ contract: 'MarketDatasetListResponse', version: 1, data: { datasets } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/refresh/preview', async (req, res, next) => {
+  try {
+    const data = await getMarketDatasetService().previewRefresh(String(req.params.id), req.body);
+    res.json({ contract: 'MarketDatasetPreviewResponse', version: 1, data });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/refresh', (req, res, next) => {
+  try {
+    const dataset = getMarketDatasetService().refreshDataset(
+      String(req.params.id),
+      String(req.body?.previewId || ''),
+      { name: req.body?.name || null }
+    );
+    res.status(201).json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets/:id/quality', (req, res, next) => {
+  try {
+    const quality = getMarketDatasetService().getQualityReport(String(req.params.id), { revisionId: req.query.revisionId || null });
+    res.json({ contract: 'MarketDatasetQualityReportResponse', version: 1, data: { quality } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets/:id/snapshots', (req, res, next) => {
+  try {
+    const snapshots = getMarketDatasetService().listSnapshots(String(req.params.id));
+    res.json({ contract: 'MarketDatasetSnapshotListResponse', version: 1, data: { snapshots } });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/snapshots', (req, res, next) => {
+  try {
+    const result = getMarketDatasetService().createSnapshot(String(req.params.id));
+    res.status(201).json({ contract: 'MarketDatasetSnapshotResponse', version: 1, data: result });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/datasets/:id/snapshots/:snapshotId/verify', (req, res, next) => {
+  try {
+    const verification = getMarketDatasetService().verifySnapshot(String(req.params.id), String(req.params.snapshotId));
+    res.json({ contract: 'MarketDatasetSnapshotVerificationResponse', version: 1, data: { verification } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/datasets/:id', (req, res, next) => {
+  try {
+    const dataset = getMarketDatasetService().getDataset(String(req.params.id), { includeRevisions: req.query.revisions === 'full' });
+    res.json({ contract: 'MarketDatasetResponse', version: 1, data: { dataset } });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/research-universes', (req, res, next) => {
+  try {
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
+    res.json({
+      contract: 'ResearchUniverseCatalogResponse',
+      version: 1,
+      data: {
+        definitions: getResearchUniverseService().listDefinitions(),
+        snapshots: getResearchUniverseService().listSnapshots({ limit }),
+        acquisitions: getResearchUniverseService().listAcquisitions({ limit })
+      }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/research-universes/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ResearchUniverseResponse',
+      version: 1,
+      data: { universe: getResearchUniverseService().getDefinition(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/research-universes/:id/acquisition-plan', async (req, res, next) => {
+  try {
+    const service = getResearchUniverseService();
+    const options = {
+      startDate: req.body?.startDate,
+      endDate: req.body?.endDate,
+      cacheMode: req.body?.cacheMode || 'cache-first',
+      includeSupport: req.body?.includeSupport !== false
+    };
+    const plan = typeof service.createAcquisitionPlan === 'function'
+      ? await service.createAcquisitionPlan(String(req.params.id), options)
+      : await service.planAcquisition(String(req.params.id), options);
+    res.status(201).json({
+      contract: 'UniverseAcquisitionPlanResponse',
+      version: 1,
+      data: { plan }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/universe-acquisitions/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'UniverseAcquisitionResponse',
+      version: 1,
+      data: { acquisition: getResearchUniverseService().getAcquisition(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/universe-acquisitions/:id/run', async (req, res, next) => {
+  try {
+    const confirmed = req.body?.confirmed === true;
+    const allowNetwork = req.body?.allowNetwork === true;
+    const acquisition = await getResearchUniverseService().acquire(String(req.params.id), {
+      safetyGate: ({ networkRequired }) => confirmed && (!networkRequired || allowNetwork)
+    });
+    res.status(acquisition.state === 'completed' ? 201 : 202).json({
+      contract: 'UniverseAcquisitionResponse',
+      version: 1,
+      data: { acquisition }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/universe-snapshots/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'UniverseSnapshotResponse',
+      version: 1,
+      data: { snapshot: getResearchUniverseService().getSnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/universe-snapshots/:id/verify', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'UniverseSnapshotVerificationResponse',
+      version: 1,
+      data: { verification: getResearchUniverseService().verifySnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/preview', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentPreviewResponse',
+      version: 1,
+      data: getExperimentService().previewExperiment(req.body)
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/compare', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentComparisonResponse',
+      version: 1,
+      data: { comparison: getExperimentService().compareExperiments(req.body?.experimentIds) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments', (req, res, next) => {
+  try {
+    const experiment = getExperimentService().createExperiment(req.body);
+    res.status(202).json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentListResponse',
+      version: 1,
+      data: { experiments: getExperimentService().listExperiments({ limit: req.query.limit, state: req.query.state || null }) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/:id/cancel', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment: getExperimentService().cancelExperiment(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/:id/reproduce', (req, res, next) => {
+  try {
+    res.status(202).json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment: getExperimentService().reproduceExperiment(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/report', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentReportResponse',
+      version: 1,
+      data: { report: getExperimentService().getExperimentReport(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/status', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentStatusResponse',
+      version: 1,
+      data: { experiment: getExperimentService().getExperimentStatus(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/evaluations', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentEvaluationPageResponse',
+      version: 1,
+      data: {
+        page: getExperimentService().listEvaluationSummaries(String(req.params.id), {
+          page: req.query.page,
+          limit: req.query.limit,
+          role: req.query.role,
+          fold: req.query.fold
+        })
+      }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/experiments/:id/evaluations/:evaluationId/reproduce', (req, res, next) => {
+  try {
+    res.status(201).json({
+      contract: 'BacktestRunResponse',
+      version: 3,
+      data: { run: getExperimentService().reproduceEvaluation(String(req.params.id), String(req.params.evaluationId)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id/evaluations/:evaluationId', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'ExperimentEvaluationResponse',
+      version: 1,
+      data: { evaluation: getExperimentService().getEvaluation(String(req.params.id), String(req.params.evaluationId)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/experiments/:id', (req, res, next) => {
+  try {
+    if (req.query.evaluations != null) {
+      throw new ServiceError(
+        400,
+        'EXPERIMENT_EVALUATIONS_MUST_BE_PAGINATED',
+        'Child evaluations are available through the paginated /evaluations endpoint'
+      );
+    }
+    res.json({
+      contract: 'ExperimentResponse',
+      version: 1,
+      data: { experiment: getExperimentService().getExperiment(String(req.params.id), { includeResult: true }) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.get('/api/market-data-snapshots/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'MarketDataSnapshotResponse',
+      version: 1,
+      data: { snapshot: getBacktestService().getMarketDataSnapshot(String(req.params.id)) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/market-data-snapshots/:id/verify', (req, res, next) => {
+  try {
+    const snapshotId = String(req.params.id);
+    const dataset = getMarketDatasetService().datasetForSnapshot(snapshotId);
+    res.json({
+      contract: 'MarketDataSnapshotVerificationResponse',
+      version: 1,
+      data: { verification: dataset
+        ? getMarketDatasetService().verifySnapshot(dataset.id, snapshotId)
+        : getBacktestService().verifyMarketDataSnapshot(snapshotId) }
+    });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/portfolio-backtests', (req, res, next) => {
+  try {
+    const run = getPortfolioBacktestService().runPortfolioBacktest(req.body);
+    res.status(201).json({
+      contract: 'PortfolioBacktestRunResponse',
+      version: 1,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/portfolio-backtests', (req, res, next) => {
+  try {
+    const runs = getPortfolioBacktestService().listRuns(req.query.limit == null ? 20 : Number(req.query.limit));
+    res.json({
+      contract: 'PortfolioBacktestRunListResponse',
+      version: 1,
+      data: { runs }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/portfolio-backtests/:id/report', (req, res, next) => {
+  try {
+    const run = getPortfolioBacktestService().getRun(String(req.params.id));
+    if (!run.report) {
+      throw new ServiceError(
+        409,
+        'PORTFOLIO_BACKTEST_REPORT_NOT_READY',
+        `A report is not available while portfolio run state is ${run.state}`
+      );
+    }
+    res.json({
+      contract: 'PortfolioBacktestReportResponse',
+      version: 1,
+      data: { report: run.report }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/portfolio-backtests/:id/reproduce', (req, res, next) => {
+  try {
+    const run = getPortfolioBacktestService().reproduceRun(String(req.params.id));
+    res.status(201).json({
+      contract: 'PortfolioBacktestRunResponse',
+      version: 1,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/portfolio-backtests/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'PortfolioBacktestRunResponse',
+      version: 1,
+      data: { run: getPortfolioBacktestService().getRun(String(req.params.id)) }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/backtests', (req, res, next) => {
+  try {
+    const run = getBacktestService().runBacktest(req.body);
+    res.status(201).json({
+      contract: 'BacktestRunResponse',
+      version: 1,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/backtests', (req, res, next) => {
+  try {
+    const limit = req.query.limit == null ? 20 : Number(req.query.limit);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      const error = new HttpError(400, 'Limit must be an integer from 1 to 100');
+      error.apiCode = 'INVALID_LIMIT';
+      throw error;
+    }
+    res.json({
+      contract: 'BacktestRunListResponse',
+      version: 1,
+      data: { runs: getBacktestService().listRuns(limit) }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/backtests/:id/report', (req, res, next) => {
+  try {
+    const run = getBacktestService().getRun(String(req.params.id));
+    if (!run.report) {
+      const error = new HttpError(409, `A report is not available while run state is ${run.state}`);
+      error.apiCode = 'BACKTEST_REPORT_NOT_READY';
+      throw error;
+    }
+    res.json({
+      contract: 'ReportResponse',
+      version: 1,
+      data: { report: run.report }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/backtests/:id/reproduce', (req, res, next) => {
+  try {
+    const run = getBacktestService().reproduceRun(String(req.params.id));
+    res.status(201).json({
+      contract: 'BacktestRunResponse',
+      version: 2,
+      data: { run }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/backtests/:id', (req, res, next) => {
+  try {
+    res.json({
+      contract: 'BacktestRunResponse',
+      version: 1,
+      data: { run: getBacktestService().getRun(String(req.params.id)) }
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get('/api/health', (req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+    timeMachine: getTimeMachineStatus(),
+    dataRows: Number(queryOne('SELECT COUNT(*) AS count FROM price_cache')?.count || 0)
+  });
+});
+
+let latestSchedulerPromise = null;
 
 async function fetchLatestDataFromTiingo(symbol) {
-  if (!TIINGO_API_KEY) {
-    console.log(`[Scheduler] No TIINGO_API_KEY, skipping ${symbol}`);
-    return { inserted: 0, rateLimited: false };
-  }
-  
-  // Check if we're in a rate limit cooldown
+  if (!TIINGO_API_KEY) return { inserted: 0, rateLimited: false, disabled: true };
   if (isRateLimited && rateLimitResetTime && Date.now() < rateLimitResetTime) {
     return { inserted: 0, rateLimited: true };
   }
-  
-  // Reset rate limit flag if cooldown expired
   if (isRateLimited && rateLimitResetTime && Date.now() >= rateLimitResetTime) {
     isRateLimited = false;
     rateLimitResetTime = null;
-    console.log('[Scheduler] Rate limit cooldown expired, resuming...');
   }
-  
+
   try {
-    // Get last 7 days to ensure we have latest
-    const endDate = new Date().toISOString().split('T')[0];
-    const startDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-    
-    const response = await fetch(
-      `https://api.tiingo.com/tiingo/daily/${symbol}/prices?startDate=${startDate}&endDate=${endDate}`,
-      { headers: { 'Authorization': `Token ${TIINGO_API_KEY}` } }
-    );
-    
-    if (!response.ok) {
-      if (response.status === 429) {
-        console.log(`[Scheduler] Rate limited for ${symbol}, pausing scheduler for 1 hour`);
-        isRateLimited = true;
-        rateLimitResetTime = Date.now() + 60 * 60 * 1000; // 1 hour cooldown
-        return { inserted: 0, rateLimited: true };
+    const endDate = getTiingoCacheService().lastCompletedSession();
+    const startDate = addDays(endDate, -14);
+    const ingestion = await marketDataProviderRegistry.ingest('tiingo-eod', {
+      symbol,
+      timeframe: '1d',
+      startDate,
+      endDate,
+      timezone: 'America/New_York',
+      session: 'us-equities-core',
+      adjustmentStatus: 'raw',
+      cacheMode: 'refresh-tail',
+      tailSessions: 5
+    });
+    if (!ingestion.bars.length) return { inserted: 0, rateLimited: false };
+
+    const inserted = withTransaction(() => {
+      let count = 0;
+      for (const bar of ingestion.bars) {
+        runSQL(`
+          INSERT OR REPLACE INTO price_cache (
+            symbol, date, timestamp, timeframe,
+            open, high, low, close, volume, source, provenance
+          ) VALUES (?, ?, ?, '1d', ?, ?, ?, ?, ?, 'tiingo-scheduled', ?)
+        `, [
+          symbol,
+          bar.timestamp.slice(0, 10),
+          bar.timestamp,
+          bar.open,
+          bar.high,
+          bar.low,
+          bar.close,
+          bar.volume,
+          JSON.stringify({ ...bar.provenance, retrieval: 'scheduled-cache-refresh' })
+        ]);
+        count += 1;
       }
-      console.log(`[Scheduler] No data for ${symbol}: ${response.status}`);
-      return { inserted: 0, rateLimited: false };
+      return count;
+    });
+
+    if (inserted > 0 && timeMachine.mode === 'live') {
+      const currentPrice = getCurrentPrice(symbol);
+      if (currentPrice) checkPendingOrders(symbol, currentPrice);
     }
-    
-    const data = await response.json();
-    let inserted = 0;
-    
-    for (const item of data) {
-      runSQL(`
-        INSERT OR REPLACE INTO price_cache (symbol, date, open, high, low, close, volume, source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'tiingo-scheduled')
-      `, [symbol.toUpperCase(), item.date, item.open, item.high, item.low, item.close, item.volume]);
-      inserted++;
-    }
-    
     return { inserted, rateLimited: false };
-  } catch (err) {
-    console.error(`[Scheduler] Error fetching ${symbol}:`, err.message);
-    return { inserted: 0, rateLimited: false };
+  } catch (error) {
+    if (error.status === 429 || error.apiCode === 'MARKET_DATA_PROVIDER_RATE_LIMITED') {
+      isRateLimited = true;
+      rateLimitResetTime = Date.now() + SCHEDULE_INTERVAL_MS;
+      return { inserted: 0, rateLimited: true };
+    }
+    console.error(`[Scheduler] ${symbol}:`, error.message);
+    return { inserted: 0, rateLimited: false, error: error.message };
   }
 }
 
 async function runScheduledUpdate() {
-  // Don't start if we're rate limited
-  if (isRateLimited) {
-    console.log('[Scheduler] Skipping update - rate limited');
-    return;
-  }
-  
-  console.log('[Scheduler] Starting scheduled data update...');
-  
-  // Get all unique symbols from cache, ordered by last update time
-  const symbols = queryAll(`
-    SELECT DISTINCT symbol FROM price_cache 
-    ORDER BY symbol
-  `);
-  const symbolList = symbols.map(s => s.symbol);
-  
-  // Limit to 20 symbols per run to avoid rate limits
-  const MAX_SYMBOLS_PER_RUN = 20;
-  const symbolsToUpdate = symbolList.slice(0, MAX_SYMBOLS_PER_RUN);
-  
-  console.log(`[Scheduler] Updating ${symbolsToUpdate.length}/${symbolList.length} symbols...`);
-  
-  let totalInserted = 0;
-  
-  for (const symbol of symbolsToUpdate) {
-    const result = await fetchLatestDataFromTiingo(symbol);
-    totalInserted += result.inserted;
-    
-    // Stop immediately if rate limited
-    if (result.rateLimited) {
-      console.log(`[Scheduler] Stopping due to rate limit after ${totalInserted} records`);
-      return;
+  if (isSchedulerRunning) return latestSchedulerPromise;
+  isSchedulerRunning = true;
+  latestSchedulerPromise = (async () => {
+    const symbols = queryAll('SELECT DISTINCT symbol FROM price_cache ORDER BY symbol')
+      .map(row => row.symbol)
+      .slice(0, 20);
+    let totalInserted = 0;
+    let processed = 0;
+    for (const symbol of symbols) {
+      const result = await fetchLatestDataFromTiingo(symbol);
+      totalInserted += result.inserted;
+      processed += 1;
+      if (result.rateLimited) break;
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
-    
-    // Longer delay between requests (1 second) to avoid rate limiting
-    await new Promise(resolve => setTimeout(resolve, 1000));
+    return { processed, totalInserted, rateLimited: isRateLimited };
+  })();
+
+  try {
+    return await latestSchedulerPromise;
+  } finally {
+    isSchedulerRunning = false;
+    latestSchedulerPromise = null;
   }
-  
-  console.log(`[Scheduler] Update complete: ${totalInserted} records inserted`);
 }
 
-// Schedule: Run every hour
-const SCHEDULE_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
-let schedulerIntervalId = null;
-
 function startScheduler() {
+  if (!TIINGO_SCHEDULER_ENABLED) {
+    console.log('[Scheduler] Tiingo updates are OFF by default; set TIINGO_SCHEDULER_ENABLED=true to opt in.');
+    return;
+  }
+  if (!TIINGO_API_KEY) {
+    console.log('[Scheduler] Disabled because TIINGO_API_KEY is not set; DEMO data remains available.');
+    return;
+  }
   if (schedulerIntervalId) return;
-  
-  console.log('[Scheduler] Starting hourly data updates...');
-  
-  // Run immediately on startup (after 30 second delay)
-  setTimeout(runScheduledUpdate, 30000);
-  
-  // Then run every hour
+  schedulerStartupTimeoutId = setTimeout(runScheduledUpdate, 30_000);
   schedulerIntervalId = setInterval(runScheduledUpdate, SCHEDULE_INTERVAL_MS);
+  console.log('[Scheduler] Hourly Tiingo updates enabled.');
 }
 
 function stopScheduler() {
-  if (schedulerIntervalId) {
-    clearInterval(schedulerIntervalId);
-    schedulerIntervalId = null;
-  }
+  if (schedulerStartupTimeoutId) clearTimeout(schedulerStartupTimeoutId);
+  if (schedulerIntervalId) clearInterval(schedulerIntervalId);
+  schedulerStartupTimeoutId = null;
+  schedulerIntervalId = null;
 }
 
-// Manual trigger endpoint (for testing)
-app.post('/api/admin/refresh-data', async (req, res) => {
-  if (req.body?.symbol) {
-    const inserted = await fetchLatestDataFromTiingo(req.body.symbol);
-    return res.json({ symbol: req.body.symbol, inserted });
+function adminAuthorized(req) {
+  const bearer = String(req.headers.authorization || '').match(/^Bearer\s+(.+)$/i)?.[1];
+  const headerToken = req.headers['x-admin-token'];
+  return Boolean(ADMIN_TOKEN && (bearer === ADMIN_TOKEN || headerToken === ADMIN_TOKEN));
+}
+
+app.post('/api/admin/refresh-data', async (req, res, next) => {
+  try {
+    if (!ADMIN_TOKEN) throw new HttpError(404, 'Admin refresh is disabled');
+    if (!adminAuthorized(req)) throw new HttpError(401, 'Invalid or missing admin token');
+    if (!TIINGO_API_KEY) throw new HttpError(503, 'Tiingo refresh is unavailable without TIINGO_API_KEY');
+
+    if (req.body?.symbol) {
+      const symbol = normalizeSymbol(req.body.symbol);
+      if (!symbol) throw new HttpError(400, 'Invalid ticker symbol');
+      const result = await fetchLatestDataFromTiingo(symbol);
+      return res.json({ symbol, ...result });
+    }
+    const result = await runScheduledUpdate();
+    res.json({ message: 'Data refresh complete', ...result });
+  } catch (error) {
+    next(error);
   }
-  
-  // Full refresh
-  runScheduledUpdate();
-  res.json({ message: 'Scheduled update triggered' });
 });
 
-// Start server
-initDB().then(() => {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Trading API server running on http://0.0.0.0:${PORT}`);
-    console.log(`Database: ${dbPath}`);
-    if (!TIINGO_API_KEY) console.warn('WARNING: TIINGO_API_KEY not set.');
-    if (!FINNHUB_API_KEY) console.warn('WARNING: FINNHUB_API_KEY not set.');
-    
-    // Start scheduled data updates
-    startScheduler();
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'API route not found' });
+});
+
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+  const status = error.status || (error.type === 'entity.parse.failed' ? 400 : 500);
+  if (status >= 500) console.error(error);
+  if (error.apiCode) {
+    return res.status(status).json({
+      error: {
+        code: error.apiCode,
+        message: error.message || 'Request failed',
+        ...(error.details ? { details: error.details } : {})
+      }
+    });
+  }
+  res.status(status).json({ error: error.message || 'Internal server error' });
+});
+
+async function startServer() {
+  await initDB();
+  return new Promise((resolve, reject) => {
+    server = app.listen(PORT, HOST, () => {
+      console.log(`Trading API server running on http://${HOST}:${PORT}`);
+      if (!TIINGO_API_KEY) console.warn('TIINGO_API_KEY is not set; using deterministic DEMO market data.');
+      if (!ADMIN_TOKEN) console.warn('ADMIN_TOKEN is not set; admin refresh endpoint is disabled.');
+      startScheduler();
+      resolve(server);
+    });
+    server.once('error', reject);
   });
-}).catch(err => {
-  console.error('Failed to initialize database:', err);
-  process.exit(1);
-});
+}
 
-process.on('SIGINT', () => {
+let isShuttingDown = false;
+
+function shutdown() {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   stopPlayback();
   stopScheduler();
   if (db) saveDB();
-  process.exit();
-});
+  if (server) {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 5000).unref();
+  } else {
+    process.exit(0);
+  }
+}
+
+if (require.main === module) {
+  startServer().catch(error => {
+    console.error('Failed to initialize server:', error);
+    process.exit(1);
+  });
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+module.exports = {
+  app,
+  attachMarketDataCatalog,
+  closeDatabase,
+  detachMarketDataCatalog,
+  getBacktestService,
+  getExperimentService,
+  getMarketDatasetService,
+  getPortfolioBacktestService,
+  getResearchUniverseService,
+  getTiingoCacheService,
+  initDB,
+  startServer
+};

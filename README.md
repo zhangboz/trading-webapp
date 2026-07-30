@@ -1,308 +1,317 @@
-# Trading Webapp - Paper Trading + Backtesting
+# Paper Trading + Backtesting Webapp
 
-**Status:** Building (Phase 4 Complete)
-**Owner:** zb
-**Developer:** Steve
-**Started:** 2026-03-07
-**Last Updated:** 2026-03-08
+A local, single-user paper-trading app with historical playback, market and
+pending orders, a server-authoritative portfolio, and no connection to a real
+brokerage account.
 
----
+## Quick start
 
-## Quick Start
+Requires Node.js 18 or newer.
 
-### ⚠️ IMPORTANT: Correct Way to Start Servers
-
-The server runs on **port 3002** (configured in `.env`). Start each manually:
-
-**Terminal 1 - Backend Server:**
-```bash
-cd server
-node index.js
-# Runs on http://localhost:3002
-```
-
-**Terminal 2 - Frontend Dev Server:**
-```bash
-cd client
+```powershell
+Copy-Item .env.example .env
+npm install
 npm run dev
-# Runs on http://localhost:3000 (proxies /api to :3002)
 ```
 
-Then open http://localhost:3000 in your browser.
+On macOS or Linux, use `cp .env.example .env` for the first command. One root
+`npm install` installs the root, client, and server dependencies. Then open
+<http://localhost:3000>. The API health endpoint is
+<http://127.0.0.1:3002/api/health>.
 
-> **Note:** The root `package.json` has a `dev` script using concurrently, but it may not work correctly. Manual startup is recommended.
+The defaults work without API keys. Add keys to `.env` only when you want the
+external market-data integrations:
 
-### First-Time Setup
+- `TIINGO_API_KEY` is used only for explicit historical-data refreshes; ticker
+  search remains local-only.
+- `FINNHUB_API_KEY` is used for live quotes when available.
 
-```bash
-# 1. Configure environment (in project root)
-cp .env.example .env
+Never commit `.env`; it is ignored by Git.
 
-# 2. Edit .env and add your API keys:
-# - TIINGO_API_KEY (get free at https://www.tiingo.com) - for historical data
-# - FINNHUB_API_KEY (optional, for real-time quotes)
+## Demo market data
+
+When `price_cache` is empty, the server seeds roughly three years of
+deterministic exchange-session demo prices for AAPL, MSFT, NVDA, TSLA, and SPY. It never
+adds the seed to a nonempty cache. Responses identify seeded records as demo
+data, and the UI displays a demo-data badge. This makes a fresh checkout
+testable offline; it is not a claim about current or historical market prices.
+
+The Datasets UI repeats a red **SYNTHETIC DEMO DATA** warning and every dataset,
+snapshot, backtest, and experiment retains its source category. A configured
+provider never changes a demo dataset into real data; it creates a separately
+identified provider dataset.
+
+## Tiingo Free-Tier Historical Data and Local Cache v6
+
+Open **Strategy workbench → Datasets** to inspect or create historical inputs.
+The catalog and research result pages distinguish four source classes:
+
+- **Synthetic demo**: deterministic synthetic daily bars. These are never described as
+  observed, raw, or adjusted real prices.
+- **CSV import**: user-supplied daily or one-minute OHLCV with an explicit
+  `raw` or `provider-adjusted` declaration. CSV describes the transport, not
+  whether the upstream source is genuine or licensed. An optional versioned
+  provenance manifest records and cross-checks source, terms, rights,
+  adjustment policy, checksum, and row count.
+- **Public external / real historical**: Tiingo end-of-day data acquired only
+  through the durable cache and app-local budget controller. Raw and
+  Tiingo-adjusted fields share one download, and the key is sent only in the
+  outbound authorization header.
+- **Legacy / unknown**: older backtests or experiments without positive dataset
+  provenance. Missing metadata never defaults to a real-provider label.
+
+The v5 source audit found no current source that simultaneously offers
+anonymous no-key access, clear local-use/storage rights, documented US daily
+OHLCV, and reliable adjustment semantics. No external bars were downloaded or
+relabeled to force a success result. See the complete
+[free market-data source audit](docs/free-market-data-source-audit.md), including
+the ranked Tiingo, Alpha Vantage, and Nasdaq Data Link authorization options.
+
+The user-authorized Tiingo Starter integration now has genuine provider-adjusted
+daily datasets for SPY, QQQ, IWM, AAPL, MSFT, NVDA, AMZN, and GOOGL from
+2010-01-04 through 2026-07-17. The bounded bootstrap used eight HTTP requests
+and 8,520,144 response bytes. Automatic scheduling is off unless
+`TIINGO_SCHEDULER_ENABLED=true` is explicitly set. Ticker search is local-only.
+Contained requests, backtests, experiments, reports, and reproductions use the
+durable cache or immutable snapshots and make zero Tiingo requests.
+
+The cache modes, local 40/hour, 800/day, 400-symbol/month, and 750 MiB/month
+guards, API/CLI commands, 429 behavior, and limitations are documented in
+[Tiingo Free-Tier Historical Data and Local Cache v6](docs/tiingo-free-tier-cache-v6.md).
+The exact sanitized acquisition and research evidence is in the
+[v6 bootstrap report](docs/tiingo-bootstrap-v6-report.md).
+
+Every ingestion is previewed through a versioned provider adapter, pinned
+US-equity session calendar, and quality pipeline before persistence. Invalid
+bars are rejected; valid previews become immutable dataset revisions and
+content-addressed snapshots. Quality reports show expected/observed/missing
+bars while keeping weekends and exchange holidays separate from actual gaps.
+
+The built-in calendar covers regular US-equity core sessions in
+`America/New_York`: 9:30 a.m.–4:00 p.m. ET, or 9:30 a.m.–1:00 p.m. on pinned
+early closes. It handles weekends, standard holidays, known exceptional
+closures, daylight-saving transitions, and 390/210 expected one-minute bars.
+It is audited for 1990–2035; pre-market, after-hours, and unscheduled closures
+not in the pinned table are outside its contract.
+
+CSV examples, provider semantics, API contracts, quality rules, limits, and
+snapshot behavior are documented in
+[Market Data Foundation v4](docs/market-data-foundation-v4.md). The Tiingo
+adapter follows Tiingo's [official EOD documentation](https://www.tiingo.com/documentation/end-of-day),
+and the calendar is pinned against the [official NYSE hours and holiday calendar](https://www.nyse.com/trade/hours-calendars).
+
+## What is authoritative
+
+The backend owns the portfolio, orders, transactions, and Time Machine clock.
+The browser renders that state and may cache chart data for performance. A
+successful order response is the point at which the UI considers a trade
+accepted.
+
+Pending orders use these trigger rules:
+
+| Order | Buy triggers when | Sell triggers when |
+| --- | --- | --- |
+| Limit | market price is at or below the limit | market price is at or above the limit |
+| Stop | market price is at or above the stop | market price is at or below the stop |
+
+Market orders require an available server-side price. Quantities must be
+positive whole shares. Resetting the portfolio returns it to $10,000 and clears
+its positions, orders, and transaction history.
+
+## Commands
+
+```text
+npm run dev      Start the API and Vite development server
+npm run server   Start only the API
+npm run client   Start only Vite, bound to localhost
+npm run build    Create the production client build
+npm test         Run the complete server test suite
+npm run strategy Validate, save, list, run, report, or reproduce DSL strategies
+npm run dataset  Inspect providers; preview/import/list/verify datasets and snapshots
+npm run experiment Preview, launch, poll, page, report, compare, or reproduce experiments
+npm run backtest Run the legacy SMA-compatible backtest command
 ```
 
-- **Frontend:** http://localhost:3000
-- **Backend API:** http://localhost:3002
+## Programmable Strategy Workbench
 
----
+Open **Strategy workbench** in the application header. **Datasets** is the
+required first stop for trusted research inputs. The durable **Strategies**
+view provides seeded SMA crossover, RSI mean-reversion, and price-channel
+examples; exact-source editing; compiler diagnostics; immutable saves; parameter
+inputs; and run settings. **Backtest runs** keeps run history and dedicated result
+URLs with source/hash context, fills, round trips, metrics, equity/drawdown,
+assumptions, provenance, and JSON/Markdown reports.
 
-## Current State (2026-03-08)
+Strategies use restricted Trading DSL v1. It is parsed to a canonical AST and
+interpreted by fixed built-ins; it cannot execute JavaScript/Python, import code,
+or access the network, filesystem, processes, environment, clock, or randomness.
+Signals use completed bars and execute at the next bar open. Every new
+saved-strategy run explicitly selects an immutable dataset snapshot and snapshots
+the exact immutable source/version, language/engine versions, hashes, normalized
+parameters, settings, data provenance, accounting histories, assumptions, and
+complete fill ledger.
 
-### ✅ Working Features
-- **Ticker Selection:** Manual entry works (type ticker, press Enter or click)
-- **Price Charts:** Historical data loads from SQLite cache (311+ days for popular stocks)
-- **Time Machine:** Live mode displays current date
-- **Portfolio:** $10,000 virtual cash, can be reset
-- **Bulk Data Download:** 20 years of data for 222 symbols (1.18M records) - ✅ COMPLETE
-- **Prefetching:** Fetches data for all watched stocks when Time Machine "Go" is clicked
-- **Smart Caching:** Only fetches stocks that aren't already cached (no redundant downloads)
-- **Ticker Search Auto-Fetch:** Selecting a stock via Ticker Search fetches data automatically (uses TimeMachine's current display date)
-- **Transaction Dates:** Transaction history reflects TimeMachine's display date (not real-world date)
-- **Tailscale Access:** Both servers exposed on 0.0.0.0 for remote access
+Use the shared service from a terminal (PowerShell examples):
 
-### ⚠️ Known Issues
-- **Ticker Search API:** Tiingo rate-limited (429 errors) - use manual entry instead
-- **Scheduler:** Stops automatically when rate-limited (1-hour cooldown)
-- **Real-time Quotes:** Not available (Finnhub may also be rate-limited)
-
-### 🔧 Recent Fixes (2026-03-08)
-1. **Rate Limit Handling:** Scheduler stops immediately on 429, with 1-hour cooldown
-2. **Manual Ticker Entry:** Fallback when search fails - type ticker, press Enter
-3. **Port Configuration:** Server runs on 3002 (from `.env`), not 3001
-4. **Time Machine Data Prefetching:** "Go" button fetches data for all watched stocks from [target_year-1, present]
-5. **Tailscale Exposure:** Frontend/backend listen on 0.0.0.0 for remote access
-6. **Smart Caching:** Only fetches stocks that aren't already cached (no redundant downloads)
-7. **Ticker Search Auto-Fetch:** Selecting a stock fetches data automatically (uses TimeMachine's current date)
-8. **Transaction Timestamps:** Transaction history reflects TimeMachine's display date
-
----
-
-## Project Structure
-
-```
-trading-webapp/
-├── client/              # React + Vite frontend
-│   ├── src/
-│   │   ├── components/  # UI components
-│   │   ├── hooks/       # Custom hooks (usePriceCache, useTimeMachine, etc.)
-│   │   ├── App.jsx      # Main app
-│   │   └── App.css      # Styles
-│   ├── vite.config.js   # Vite config (proxies /api to :3002, host: 0.0.0.0)
-│   └── package.json
-├── server/              # Node.js + Express backend
-│   ├── index.js         # Main server + API routes (listens on 0.0.0.0:3002)
-│   └── package.json
-├── data/                # SQLite database (auto-created)
-│   └── trading.db
-├── scripts/             # Utility scripts
-│   └── bulk_download.py  # Bulk download 20 years of data
-├── package.json         # Root workspace
-├── .env                 # Environment (PORT=3002, API keys)
-├── .env.example         # Environment template
-└── README.md
+```powershell
+npm run strategy -- list
+npm run strategy -- validate --source-file .\my-strategy.dsl
+npm run strategy -- save --source-file .\my-strategy.dsl
+npm run dataset -- list
+npm run strategy -- run --strategy sma-crossover --version 1 --snapshot-id SNAPSHOT_ID --starting-cash 10000 --parameters '{"fastPeriod":10,"slowPeriod":30}'
+npm run strategy -- report --run-id RUN_ID --format markdown
+npm run strategy -- reproduce --run-id RUN_ID
 ```
 
----
+Commands emit a compact structured result (or the requested report) and use the
+same compiler, interpreter, persistence, normalized data, and engine path as the
+API and browser. The default runtime database is `data/trading.db`. The legacy
+command remains available for compatibility; pass `--snapshot-id` to route it
+through the explicit saved-strategy snapshot path.
 
-## API Endpoints
+With the API running, launch a saved strategy through HTTP:
 
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| GET | `/api/portfolio` | Get current portfolio (cash + positions) |
-| POST | `/api/portfolio/reset` | Reset to $10,000 |
-| GET | `/api/stocks/search?q=QUERY` | Search tickers (may be rate-limited) |
-| GET | `/api/stocks/:symbol/history?from=DATE&to=DATE` | Historical prices (from SQLite cache) |
-| GET | `/api/stocks/:symbol/quote` | Quote from cache (no live data) |
-| POST | `/api/orders` | Place order (market/limit/stop) |
-| GET | `/api/orders?status=pending` | List orders |
-| DELETE | `/api/orders/:id` | Cancel pending order |
-| POST | `/api/orders/calculate-fees` | Preview fees for trade |
-| GET | `/api/transactions` | Transaction history |
-| **Time Machine** | | |
-| GET | `/api/timemachine/status` | Get current mode, time, speed |
-| POST | `/api/timemachine/set` | Set mode (live/historical) and datetime |
-| POST | `/api/timemachine/speed` | Set playback speed |
-| POST | `/api/timemachine/pause` | Pause playback |
-| POST | `/api/timemachine/resume` | Resume playback |
-| POST | `/api/timemachine/tick` | Advance simulation time by 1 tick |
-| GET | `/api/health` | Health check |
+```powershell
+$body = @{
+  marketDataSnapshotId = 'SNAPSHOT_ID'
+  startingCash = 10000
+  parameters = @{ fastPeriod = 10; slowPeriod = 30 }
+} | ConvertTo-Json -Depth 4
 
----
-
-## Architecture (Phase 4)
-
-The app runs primarily in the browser with minimal backend dependencies:
-
-```
-Frontend (Browser)                    Backend (Server)
-─────────────────────                 ─────────────────
-- All app logic                       - Data provider only
-- Portfolio state (SessionStorage)    - /api/stocks/:symbol/history
-- TimeMachine playback                - /api/stocks/search (rate-limited)
-- Order execution                     - /api/stocks/tickers
-- Transaction logs                    - /api/orders/calculate-fees
-- Price cache (IndexedDB)
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3002/api/strategies/sma-crossover/versions/1/backtests -ContentType application/json -Body $body
+Invoke-RestMethod http://127.0.0.1:3002/api/backtests/$($run.data.run.id)
+Invoke-RestMethod http://127.0.0.1:3002/api/backtests/$($run.data.run.id)/report
+Invoke-RestMethod http://127.0.0.1:3002/api/backtests?limit=20
 ```
 
-**Why this approach:**
-- Avoids Tiingo API rate limits by caching data locally
-- Faster playback during backtesting (no network calls)
-- Simpler architecture for a single-user "toy" app
+The report endpoint returns structured JSON plus human-readable Markdown. See
+[the complete language and agent guide](docs/strategy-language-v1.md),
+[the architecture decision](docs/backtesting-architecture.md),
+[the experiment and worker guide](docs/experiments.md),
+[the current project status](docs/project-status.md), and
+[the external-framework research brief](docs/framework-research.md).
 
-**Data persistence:**
-- **IndexedDB** - Price history (survives browser close)
-- **SessionStorage** - Portfolio, orders, transactions (cleared on tab close)
+## Multi-asset portfolio rotation
 
----
+Open **Strategy workbench > Portfolio rotation** to test a model or rule system
+that emits dated target allocations. This is separate from the single-asset
+Trading DSL. A target can reduce one ticker to zero, add another ticker, or
+allocate any remaining weight to `CASH`.
 
-## Tiingo API Rate Limits
+Each ticker is snapshotted independently before a run. Decisions are evaluated
+against completed bars shared by the full universe and fill at the next common
+bar open. The engine sells before buying, uses whole shares, applies the selected
+fee/slippage profile, and enforces configurable maximum positions, maximum
+ticker weight, minimum cash, and optional turnover per rebalance. Saved reports
+contain allocation history, per-symbol fills, cash/equity/drawdown, target-vs-
+actual weight drift, an equal-weight benchmark, and exact reproduction hashes.
 
-The free Tiingo API has strict rate limits. When exceeded:
-1. Search API returns `{ rateLimited: true }` with a hint
-2. Frontend shows manual entry option
-3. Scheduler stops for 1 hour
+The browser includes an executable AAPL/NVDA/TSLA/MSFT/MU example. The same run
+can be launched through the API:
 
-**Workarounds:**
-- Use manual ticker entry (type ticker, press Enter)
-- Pre-populate SQLite cache via bulk download
-- Wait for rate limit to reset (1 hour)
+```powershell
+$body = @{
+  name = 'Model sector rotation'
+  symbols = @('AAPL', 'NVDA', 'TSLA', 'MSFT', 'MU')
+  startDate = '2025-06-02'
+  endDate = '2025-07-10'
+  startingCash = 10000
+  strategy = @{
+    type = 'scheduled-target-weights'
+    initialWeights = @{ AAPL = .25; NVDA = .25; TSLA = .25; MSFT = .25 }
+    decisions = @(
+      @{
+        signalDate = '2025-06-20'
+        reason = 'Reduce software exposure'
+        targetWeights = @{ AAPL = .25; NVDA = .25; TSLA = .25; MU = .25 }
+      },
+      @{
+        signalDate = '2025-06-30'
+        reason = 'Hold dry powder'
+        targetWeights = @{ AAPL = .25; TSLA = .25; CASH = .50 }
+      }
+    )
+  }
+  constraints = @{ maxPositions = 5; maxPositionWeight = .50; minCashWeight = 0 }
+} | ConvertTo-Json -Depth 8
 
----
-
-## Local Historical Data
-
-The app caches price data in IndexedDB (browser storage). Data is fetched from the backend's SQLite cache.
-
-### How IndexedDB Caching Works
-
-**Q: Does IndexedDB wipe all data and rewrite?**  
-**A: No!** IndexedDB uses `bulkPut()` which:
-- ✅ Inserts new records
-- ✅ Updates existing records (if duplicate date+symbol)
-- ✅ Leaves other data untouched
-- ❌ Does NOT delete or wipe data
-
-**Smart Caching Behavior:**
-1. **Check cache first:** `getPrices()` checks if data is already cached for the requested date range
-2. **Only fetch if needed:** If cache exists and covers the date range, returns cached data
-3. **Incremental updates:** New stock selections only fetch that stock's data
-4. **No redundant downloads:** Pressing "GO" multiple times only fetches stocks that aren't cached
-
-**Example:**
-```
-1. User selects 2018-01-01, presses GO
-   → Fetches AAPL, MSFT, GOOGL data (2017-2026)
-   
-2. User plays simulation to 2019-08-02
-   → No data fetch (using cached data)
-   
-3. User selects TSLA via Ticker Search at 2019-08-02
-   → Fetches ONLY TSLA data (2018-2026)
-   → AAPL, MSFT, GOOGL data remains in cache
-   
-4. User presses GO again for 2018-01-01
-   → Checks cache: AAPL, MSFT, GOOGL, TSLA all cached
-   → Fetches nothing (all data already in cache)
+$run = Invoke-RestMethod -Method Post -Uri http://127.0.0.1:3002/api/portfolio-backtests -ContentType application/json -Body $body
+Invoke-RestMethod http://127.0.0.1:3002/api/portfolio-backtests/$($run.data.run.id)/report
+Invoke-RestMethod -Method Post http://127.0.0.1:3002/api/portfolio-backtests/$($run.data.run.id)/reproduce
 ```
 
-### Pre-populating Cache (COMPLETED)
+No allocation strategy can guarantee a positive return. The adapter measures
+historical results under stated assumptions; it does not call a model, place
+live orders, model taxes, or eliminate selection/overfitting risk.
 
-**Status:** ✅ Complete - 1.18M records, 222 symbols, 20 years each
+## Experiments
 
-The backend's SQLite (`data/trading.db`) is pre-populated via bulk download:
+The **Experiments** tab runs bounded parameter sweeps or chronological
+walk-forward studies against an explicitly selected immutable snapshot. A
+single durable worker executes one experiment at a time, checkpoints progress
+between child evaluations, supports cancellation, and requeues interrupted work
+after restart. Completed results omit heavyweight child histories; status
+polling is compact and child summaries are lazy, filtered, and paginated.
 
-```bash
-pip install yfinance pandas
-python scripts/bulk_download.py --full --years 20
+Warnings carry a scope such as selected result, aggregate out-of-sample,
+locked test, fold, experiment protocol, or individual candidate. Losing
+candidate warnings are not shown as unlabelled warnings on the winner.
+
+See [Experiments and worker lifecycle](docs/experiments.md) for API/CLI commands,
+metrics, persistence, reproduction, resource limits, and interpretation.
+
+### Backtesting and data limitations
+
+- The bundled feed is synthetic daily demo data. The CSV adapter accepts daily
+  and one-minute bars, while the optional Tiingo adapter is daily-only; daily
+  data is never relabelled or expanded into intraday bars.
+- The reference engine uses whole shares, long-only positions, next-bar-open
+  fills, configurable all-cash/percent sizing, basic risk exits, and simplified
+  fee assumptions. It does not model liquidity, partial fills, latency, taxes,
+  corporate actions, or production-grade slippage.
+- Open positions are marked to the final close. Win rate is `null` until at
+  least one round trip closes.
+- `fillCount` counts executions; `completedRoundTrips` counts closed buy/sell
+  pairs. The separate buy-and-hold benchmark enters at the first bar open,
+  unlike a DSL strategy's next-bar entry, and reports label that distinction.
+- The session calendar covers regular US-equity core hours, not pre-market,
+  after-hours, auctions, halt calendars, or every possible unscheduled closure.
+- Corporate-action adjustments are accepted only when explicitly supplied by
+  a provider or declared by the CSV importer; the app never invents them.
+- Live brokers, real-money execution, shorts, options, news, MCP, and model API
+  calls are intentionally not implemented.
+
+## Security defaults
+
+Both services started through the root scripts bind to the local machine by
+default. The API accepts browser requests from localhost/127.0.0.1/[::1] and
+the exact additional origins in `CORS_ORIGINS`. The admin refresh endpoint
+returns 404 when `ADMIN_TOKEN` is empty; when configured, it accepts either
+`Authorization: Bearer <token>` or `X-Admin-Token: <token>`.
+
+This is still a single-user development app: ordinary portfolio and order APIs
+do not provide user accounts or authentication. Do not expose it directly to
+the public internet.
+
+To test from another trusted device on your LAN, explicitly set `HOST=0.0.0.0`,
+add the frontend's LAN URL to `CORS_ORIGINS`, and start Vite with a LAN bind in a
+second terminal:
+
+```powershell
+npm run server
+npm --prefix client run dev -- --host 0.0.0.0
 ```
 
-This uses yfinance (unofficial but free/unlimited) to download historical data.
+Use a firewall, a strong `ADMIN_TOKEN`, and a trusted network. Setting
+`HOST=0.0.0.0` is an opt-in to network access, not an authentication layer.
 
-**Results:**
-- 1.18M+ price records
-- 222 tickers from S&P 500 + NASDAQ-100
-- 20+ years of history per stock (2006-2026)
-- 6 tickers failed to download
+## Data and configuration
 
----
+- Runtime database: `data/trading.db` (created automatically, ignored by Git)
+- Environment file: root `.env`, copied from `.env.example`
+- Frontend: `client/`
+- API: `server/`
+- Historical bulk-download helper: `scripts/bulk_download.py`
 
-## Time Machine & Data Prefetching
-
-### How It Works:
-
-1. **Select Stocks:** Add stocks to portfolio or view them
-2. **Set Historical Date:** Use Time Machine to set a target date (e.g., 2018-03-01 09:00 AM)
-3. **Click "Go":** App prefetches data for ALL watched stocks from [target_year-1, present]
-4. **Play/Step:** All UI components update with historical prices:
-   - StockInfo shows correct price for that date
-   - Portfolio values update based on historical prices
-   - Chart updates to show data up to simulation date
-   - Limit/stop orders trigger at historical price points
-
-### Example Workflow:
-
-```
-1. Buy TSLA, AAPL, WMT
-2. View MSFT (don't own, just viewing)
-3. Set Time Machine to "2018-03-01 09:00 AM"
-4. Click "Go"
-   → Fetches 2017-2026 data for TSLA, AAPL, WMT, MSFT
-   → App caches ~20 years of data for each stock
-   → Progress bar shows loading status
-5. Click "Play"
-   → Ticker advances day by day
-   → All prices update in real-time
-   → Portfolio value recalculates
-   → Chart shows historical movement
-   → Orders trigger at correct price points
-```
-
----
-
-## Phase Status
-
-### Phase 1-3: Foundation + Paper Trading + Backtesting ✅
-(See git history for details)
-
-### Phase 4: Frontend Migration (2026-03-08) ✅
-- [x] Dexie.js IndexedDB wrapper for price caching
-- [x] `usePriceCache` hook - fetch & cache historical data
-- [x] `useTimeMachine` hook - all playback logic in frontend
-- [x] `usePortfolio` hook - in-memory portfolio with SessionStorage
-- [x] `useTransactions` hook - transaction log
-- [x] `useOrders` hook - pending limit/stop orders
-- [x] TransactionHistory component
-- [x] Updated all components to use new hooks
-- [x] Manual ticker entry fallback for rate limits
-- [x] Time Machine data prefetching for backtesting
-- [x] Bulk download 20 years of data (in progress)
-
-### Phase 5: Polish (Next)
-- [ ] Professional styling improvements
-- [ ] Error handling, loading states
-- [ ] Test full backtesting workflow
-- [ ] Fix/replace Tiingo search API
-
----
-
-## Notes
-
-- Data persists in browser IndexedDB across sessions
-- Portfolio/orders reset when browser tab closes (by design - it's a "toy")
-- Backend is now just a thin data provider
-- Server port is 3002 (configured in `.env`), not 3001
-- Both frontend and backend exposed on 0.0.0.0 for Tailscale access
-- When Time Machine "Go" is clicked, all watched stocks get 20+ years of data cached
-
----
-
-## Access URLs
-
-| Service | Local | Tailscale |
-|---------|-------|-----------|
-| Frontend | http://localhost:3000 | http://100.125.157.50:3000 |
-| Backend API | http://localhost:3002 | http://100.125.157.50:3002 |
-
-> **Tailscale IP:** `100.125.157.50` - access from another PC on your Tailscale network
+The bulk-download helper is optional and has separate Python dependencies; it
+is not needed for the seeded demo experience.

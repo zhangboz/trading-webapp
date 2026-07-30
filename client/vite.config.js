@@ -5,7 +5,8 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 3000,
-    host: true,  // Listen on all interfaces (0.0.0.0) for Tailscale access
+    // Local-only by default. Set HOST=0.0.0.0 explicitly for LAN access.
+    host: process.env.HOST || '127.0.0.1',
     proxy: {
       '/api': {
         target: 'http://localhost:3002',

@@ -1,10 +1,19 @@
 import { useState, useCallback, useRef } from 'react'
-import db, { priceCache } from '../db'
+import { PRICE_CACHE_VERSION, priceCache } from '../db'
+import { formatLocalDate } from '../utils/localDate'
 
 const API_BASE = '/api'
 
 // Module-level cache for in-flight requests to prevent duplicates
 const inflightRequests = new Map()
+
+function expectedTradingDate(dateString) {
+  const date = new Date(`${dateString}T00:00:00.000Z`)
+  const day = date.getUTCDay()
+  if (day === 0) date.setUTCDate(date.getUTCDate() - 2)
+  if (day === 6) date.setUTCDate(date.getUTCDate() - 1)
+  return date.toISOString().slice(0, 10)
+}
 
 /**
  * Hook for managing price data with IndexedDB caching
@@ -40,15 +49,25 @@ export function usePriceCache() {
         const meta = await priceCache.getCacheMeta(symbol)
         const now = Date.now()
         const CACHE_TTL = 24 * 60 * 60 * 1000 // 24 hours
+        const metaStartGapDays = meta?.dateStart
+          ? (Date.parse(meta.dateStart) - Date.parse(fromDate)) / 86400000
+          : Number.POSITIVE_INFINITY
 
         // If cache exists and covers the date range and isn't stale, use it
         if (meta && 
+            meta.version === PRICE_CACHE_VERSION &&
             (now - meta.fetchedAt) < CACHE_TTL &&
-            meta.dateStart <= fromDate &&
-            meta.dateEnd >= toDate) {
-          console.log(`[Cache] Using cached data for ${symbol} (${meta.dateStart} to ${meta.dateEnd})`)
+            metaStartGapDays <= 4 &&
+            meta.dateEnd >= expectedTradingDate(toDate)) {
           const prices = await priceCache.getPrices(symbol, fromDate, toDate)
-          return { data: prices, source: 'cache', dateRange: { start: meta.dateStart, end: meta.dateEnd } }
+          const actualStart = prices[0]?.date
+          const actualEnd = prices.at(-1)?.date
+          const startGapDays = actualStart
+            ? (Date.parse(actualStart) - Date.parse(fromDate)) / 86400000
+            : Number.POSITIVE_INFINITY
+          if (startGapDays >= 0 && startGapDays <= 4 && actualEnd >= expectedTradingDate(toDate)) {
+            return { data: prices, source: prices[0]?.source || 'cache', dateRange: { start: actualStart, end: actualEnd } }
+          }
         }
 
         // Fetch from server
@@ -61,16 +80,20 @@ export function usePriceCache() {
         }
 
         const data = await res.json()
+        const priceRows = (data.data || []).map(row => ({
+          ...row,
+          source: row.source || data.source
+        }))
         
         // Save to IndexedDB
-        if (data.data && data.data.length > 0) {
-          await priceCache.savePrices(symbol, data.data)
-          console.log(`[Cache] Saved ${data.data.length} prices for ${symbol}`)
+        if (priceRows.length > 0) {
+          await priceCache.savePrices(symbol, priceRows)
+          console.log(`[Cache] Saved ${priceRows.length} prices for ${symbol}`)
         }
 
         return { 
-          data: data.data, 
-          source: 'server',
+          data: priceRows,
+          source: data.source || 'server',
           dateRange: data.dateRange
         }
       } finally {
@@ -104,14 +127,15 @@ export function usePriceCache() {
     const targetYear = target.getFullYear()
     
     // Start from target year - 1 to ensure we have enough historical data
-    const startDate = new Date(targetYear - 1, 0, 1).toISOString().split('T')[0]
-    const endDate = new Date().toISOString().split('T')[0]
+    const startDate = formatLocalDate(new Date(targetYear - 1, 0, 1))
+    const endDate = formatLocalDate(new Date())
     
     // Check which symbols need fetching (not cached or cache doesn't cover date range)
     const symbolsToFetch = []
     for (const symbol of symbols) {
       const meta = await priceCache.getCacheMeta(symbol)
-      if (!meta || meta.dateStart > startDate || meta.dateEnd < endDate) {
+      const isStale = !meta || (Date.now() - meta.fetchedAt) >= 24 * 60 * 60 * 1000
+      if (!meta || meta.version !== PRICE_CACHE_VERSION || meta.dateStart > startDate || meta.dateEnd < expectedTradingDate(endDate) || isStale) {
         symbolsToFetch.push(symbol)
       } else {
         console.log(`[Cache] ${symbol} already cached (${meta.dateStart} to ${meta.dateEnd})`)
@@ -163,12 +187,12 @@ export function usePriceCache() {
     const targetYear = target.getFullYear()
     
     // Start from target year - 1 to ensure we have enough historical data
-    const startDate = new Date(targetYear - 1, 0, 1).toISOString().split('T')[0]
-    const endDate = new Date().toISOString().split('T')[0]
+    const startDate = formatLocalDate(new Date(targetYear - 1, 0, 1))
+    const endDate = formatLocalDate(new Date())
     
     // Check if already cached
     const meta = await priceCache.getCacheMeta(symbol)
-    if (meta && meta.dateStart <= startDate && meta.dateEnd >= endDate) {
+    if (meta && meta.version === PRICE_CACHE_VERSION && meta.dateStart <= startDate && meta.dateEnd >= endDate) {
       console.log(`[Cache] ${symbol} already cached (${meta.dateStart} to ${meta.dateEnd})`)
       return { cached: true }
     }

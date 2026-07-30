@@ -14,6 +14,7 @@ Requirements:
 """
 
 import argparse
+import json
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -148,17 +149,19 @@ def insert_records(conn: sqlite3.Connection, records: list[dict], source: str = 
         try:
             cursor.execute("""
                 INSERT OR REPLACE INTO price_cache 
-                (symbol, date, open, high, low, close, volume, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (symbol, date, timestamp, timeframe, open, high, low, close, volume, source, provenance)
+                VALUES (?, ?, ?, '1d', ?, ?, ?, ?, ?, ?, ?)
             """, (
                 rec['symbol'],
                 rec['date'],
+                f"{rec['date']}T00:00:00.000Z",
                 rec['open'],
                 rec['high'],
                 rec['low'],
                 rec['close'],
                 rec['volume'],
-                source
+                source,
+                json.dumps({"provider": "yfinance", "retrieval": "bulk-download"})
             ))
             inserted += 1
         except Exception as e:
