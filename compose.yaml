@@ -1,0 +1,51 @@
+name: trading-lab
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3002"
+      TRADING_DB_PATH: /app/data/trading.db
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      TIINGO_API_KEY: ${TIINGO_API_KEY:-}
+      TIINGO_SCHEDULER_ENABLED: "false"
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+    volumes:
+      - trading-lab-data:/app/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3002/api/health').then(response => { if (!response.ok) process.exit(1); }).catch(() => process.exit(1))"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:80"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "--quiet", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  trading-lab-data:
+    name: trading-lab-data

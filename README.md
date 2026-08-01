@@ -4,29 +4,59 @@ A local, single-user paper-trading app with historical playback, market and
 pending orders, a server-authoritative portfolio, and no connection to a real
 brokerage account.
 
-## Quick start
+## Quick start with Docker
 
-Requires Node.js 18 or newer.
+Requires Docker Desktop, or Docker Engine with Docker Compose v2. No Node.js,
+Python, or npm installation is required on the host.
 
-```powershell
-Copy-Item .env.example .env
-npm install
-npm run dev
+On Windows PowerShell, run:
+
+```text
+.\docker-start.cmd
 ```
 
-On macOS or Linux, use `cp .env.example .env` for the first command. One root
-`npm install` installs the root, client, and server dependencies. Then open
-<http://localhost:3000>. The API health endpoint is
-<http://127.0.0.1:3002/api/health>.
+From Windows Command Prompt, run `docker-start.cmd`.
 
-The defaults work without API keys. Add keys to `.env` only when you want the
-external market-data integrations:
+On macOS or Linux, run:
 
-- `TIINGO_API_KEY` is used only for explicit historical-data refreshes; ticker
-  search remains local-only.
-- `FINNHUB_API_KEY` is used for live quotes when available.
+```bash
+bash ./docker-start.sh
+```
+
+The launcher checks that Docker is running, asks once for an optional Tiingo
+API key, builds the frontend and API containers, and starts the app. Press
+Enter at the key prompt to use offline deterministic demo data. Then open
+<http://localhost:3000>.
+
+The direct Compose equivalent is:
+
+```text
+docker compose up --build --detach
+```
+
+The API health endpoint is available through the same local origin at
+<http://localhost:3000/api/health>. The API is not published on a separate
+host port.
+
+The default setup uses synthetic demo data and does not enable the Tiingo
+scheduler. A configured Tiingo key is used only for explicitly requested
+historical-data operations; it does not start background acquisition.
 
 Never commit `.env`; it is ignored by Git.
+
+## Docker lifecycle
+
+```text
+docker compose logs -f                Follow application logs
+docker compose down                   Stop containers and keep local data
+docker compose up --build --detach    Rebuild after pulling updates
+docker compose down --volumes         Reset the local database and demo state
+```
+
+The SQLite database is stored in the named Docker volume
+`trading-lab-data`, so rebuilding or stopping the containers does not remove
+paper-trading state. `docker compose down --volumes` is intentionally
+destructive and recreates a fresh demo database on the next start.
 
 ## Demo market data
 
@@ -118,18 +148,31 @@ Market orders require an available server-side price. Quantities must be
 positive whole shares. Resetting the portfolio returns it to $10,000 and clears
 its positions, orders, and transaction history.
 
-## Commands
+## User commands
 
 ```text
-npm run dev      Start the API and Vite development server
-npm run server   Start only the API
-npm run client   Start only Vite, bound to localhost
-npm run build    Create the production client build
-npm test         Run the complete server test suite
-npm run strategy Validate, save, list, run, report, or reproduce DSL strategies
-npm run dataset  Inspect providers; preview/import/list/verify datasets and snapshots
+.\docker-start.cmd                  Start or rebuild the local Docker app (Windows)
+bash ./docker-start.sh              Start or rebuild the local Docker app (macOS/Linux)
+docker compose logs -f              Follow application logs
+docker compose down                 Stop containers and keep local data
+docker compose down --volumes       Reset local database and demo state
+```
+
+The existing npm commands remain available for repository maintainers and
+automation, but are not required for the Docker setup.
+
+## Maintainer and automation commands
+
+```text
+npm run dev       Start the API and Vite development server
+npm run server    Start only the API
+npm run client    Start only Vite, bound to localhost
+npm run build     Create the production client build
+npm test          Run the complete server test suite
+npm run strategy  Validate, save, list, run, report, or reproduce DSL strategies
+npm run dataset   Inspect providers; preview/import/list/verify datasets and snapshots
 npm run experiment Preview, launch, poll, page, report, compare, or reproduce experiments
-npm run backtest Run the legacy SMA-compatible backtest command
+npm run backtest  Run the legacy SMA-compatible backtest command
 ```
 
 ## Programmable Strategy Workbench
